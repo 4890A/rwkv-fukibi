@@ -39,6 +39,8 @@ def option(name: str, default: str) -> str:
 
 def peak_memory(one: engine.Engine) -> int | None:
     """The most memory the engine's process has held, in bytes (Linux)."""
+    if one._proc is None:
+        return None  # (a WebAssembly engine: no process of its own)
     try:
         with open(f"/proc/{one._proc.pid}/status") as status:
             for line in status:

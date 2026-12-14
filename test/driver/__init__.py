@@ -889,10 +889,54 @@ def step() -> None:
         review_until(29, "engine_lost")
     elif phase == "engine_lost":
         if state["question"] is not None:
-            addon()._session.engine._proc.kill()
-            go("review_5")
+            eng = addon()._session.engine
+            if eng._proc is not None:
+                eng._proc.kill()
+                go("review_5")
+            else:
+                # The WebAssembly engine: its worker is ended in the page, and
+                # nobody is told (as when the system ends it): the add-on must
+                # find out by itself, within seconds. Here while the worker
+                # waits for work; one ended in the middle of a request is
+                # test_wasm.py's. That the web view's worker has opened its
+                # life line, which is what tells of the latter, is noted.
+                from rwkv_review import wasm_engine
+
+                ended = state.get("worker_ended")
+                if ended is None:
+                    # (not in the middle of a request: idle for some steps)
+                    state["worker_idle"] = state.get("worker_idle", 0) + 1 if eng._wasm._polls == 1 else 0
+                    if state["worker_idle"] >= 3:
+                        state["worker_ended"] = False
+                        state["worker_life_line"] = eng._wasm.life_line
+                        wasm_engine._HOST._view.page().runJavaScript(f"rwkvWorkers[{json.dumps(eng._wasm.eid)}].terminate(); true", lambda _done: state.update(worker_ended=time.time()))
+                elif ended is not False and not eng.alive():
+                    if "came_back" not in log["events"]:
+                        event("worker_ended", found_after=round(time.time() - ended, 2), error=eng._wasm.last_error, life_line=state["worker_life_line"])
+                        # The add-on finds out when it next asks its engine
+                        # (with the answer to a card), and starts the
+                        # WebAssembly engine again by itself.
+                        state["lost_session"] = addon()._session
+                        go("came_back")
+                    else:
+                        go("review_5")
+    elif phase == "came_back":
+        session = addon()._session
+        if session is state["lost_session"]:
+            if session.ready and state["question"] is not None and mw.state == "review":
+                answer_question()
+        elif session is not None and session.ready and state["question"] is not None:
+            state["more_answers"] = state["n"] - 29
+            event("came_back", times=len(addon()._came_back), replayed=session.timings.get("replayed"), reviews=session.count, revlog=revlog())
+            # Not time after time: an engine lost soon after its start, with
+            # the tries for that used up, stays stopped, which is what the
+            # next steps are about.
+            addon()._came_back[:] = [time.monotonic()] * addon().AGAIN_TIMES
+            state["worker_ended"] = None
+            state["worker_idle"] = 0
+            go("engine_lost")
     elif phase == "review_5":
-        review_until(32, "lost_check")
+        review_until(32 + state.get("more_answers", 0), "lost_check")
     elif phase == "lost_check":
         from rwkv_review.dialog import Dialog
 

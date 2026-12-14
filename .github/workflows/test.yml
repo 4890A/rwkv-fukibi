@@ -3,6 +3,9 @@ name: Tests
 # The add-on in stock Anki, on Linux and Windows. Engines and weights come from the
 # branch engines. macOS is not here: its runner costs ten times the minutes; the tests
 # run there when the engines are built (engines.yml).
+#
+# On Linux also the WebAssembly engine (rwkv_review/wasm_engine.py), once the branch
+# engines carries one (rwkv-sim-wasm.wasm): without it the run says so in a warning.
 
 on:
   workflow_dispatch:
@@ -49,8 +52,32 @@ jobs:
         run: python -m pip install anki==26.09.4 aqt==26.09.4
       - name: The add-on on the anki library
         run: python test/test_library.py
+      - name: How the add-on picks, starts and talks to its engine
+        if: runner.os == 'Linux'
+        run: python test/test_engine.py
       - name: The add-on in the Anki application
         run: python test/test_app.py
+      - name: Is there a WebAssembly engine on the branch engines?
+        id: wasm
+        if: runner.os == 'Linux'
+        run: |
+          if [ -e engines/rwkv-sim-wasm.wasm ]; then
+            echo "there=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::The branch engines has no rwkv-sim-wasm.wasm: the WebAssembly engine was not tested."
+          fi
+      - uses: actions/setup-node@v4
+        if: steps.wasm.outputs.there == 'true'
+        with:
+          node-version: "22"
+      - name: The WebAssembly engine against the program (in Node, without Qt)
+        if: steps.wasm.outputs.there == 'true'
+        run: python test/test_wasm.py
+      - name: The add-on in the Anki application, on the WebAssembly engine
+        if: steps.wasm.outputs.there == 'true'
+        env:
+          RWKV_TEST_OUT: ${{ github.workspace }}/test-output/wasm
+        run: QT_QPA_PLATFORM=offscreen RWKV_USE_WASM=1 python test/test_app.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:

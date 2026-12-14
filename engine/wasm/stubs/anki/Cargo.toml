@@ -1,0 +1,23 @@
+[package]
+name = "anki"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[features]
+default = ["rwkv-sm40"]
+rwkv-sm40 = []
+
+[dependencies]
+anki_io = { path = "../anki_io" }
+anki_proto = { path = "../anki_proto" }
+blake3 = { version = "1", default-features = false, features = ["pure"] }
+fsrs = { git = "https://github.com/open-spaced-repetition/fsrs-rs.git", rev = "9fb03928d8c8fd84f5b9df2b2f6ddc631e6cae81" }
+half = "2"
+prost = { path = "../prost" }
+rayon = { path = "../rayon" }
+rusqlite = { path = "../rusqlite" }
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.157"
+tracing = { path = "../tracing" }

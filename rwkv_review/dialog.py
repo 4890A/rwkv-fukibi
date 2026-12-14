@@ -24,7 +24,7 @@ from aqt.qt import (
 )
 from aqt.utils import showInfo, tooltip
 
-from . import calibration_window, deckoptions, first_run, patch, settings
+from . import calibration_window, deckoptions, engine, first_run, patch, settings
 
 SETTINGS_ARE = {
     "fork": (
@@ -149,8 +149,14 @@ class Dialog(QDialog):
         ranked = sum(1 for card in session.cards.values() if card.on)
         seconds = ", ".join(f"{name} {value:.2f}" for name, value in session.timings.items())
         err = f" ({html.escape(str(session.last_error))})" if session.last_error else ""
+        running = session.engine
+        how = ""
+        if running is not None and running.mode == engine.WASM:
+            # (several times slower than the program: said, and why it is so here)
+            why = engine.fallback_reason()
+            how = " The engine runs as WebAssembly" + (f": its program could not be started ({html.escape(why)})." if why else ".")
         self.status.setText(
-            f"<b>{html.escape(str(session.status))}</b>: model {html.escape(str(session.model))}{' with ' + html.escape(str(session.instant_model)) if session.instant_model else ''}, {html.escape(str(session.config['precision']))} state, {session.count:,} reviews in it.<br>"
+            f"<b>{html.escape(str(session.status))}</b>: model {html.escape(str(session.model))}{' with ' + html.escape(str(session.instant_model)) if session.instant_model else ''}, {html.escape(str(session.config['precision']))} state, {session.count:,} reviews in it.{how}<br>"
             f"{ranked:,} of {len(session.cards):,} cards in the review queue are ranked by the model; {due:,} are at or below their target or, without a prediction, due by date.<br>"
             f"Anki's own queue asked {patch.state.asked} times, left alone {patch.state.skipped}; failures {session.failures}"
             f"{err}.<br>"

@@ -184,7 +184,7 @@ def main() -> None:
 def memory(session: Session, field: str) -> str:
     engine = session.engine
     try:
-        assert engine is not None
+        assert engine is not None and engine._proc is not None  # (the engine as a program)
         with open(f"/proc/{engine._proc.pid}/status") as status:
             for line in status:
                 if line.startswith(field + ":"):

@@ -12,7 +12,6 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 
 use anki::rwkv::ReviewInput;
 use anyhow::bail;
@@ -157,7 +156,7 @@ impl Sim {
             }
             let total_days = through.saturating_sub(from).saturating_add(1);
             for day in from..=through {
-                if self.cancel.load(Ordering::Acquire) > 0 {
+                if crate::cancel_requested(&self.cancel) {
                     memorised.cancelled = true;
                     break;
                 }

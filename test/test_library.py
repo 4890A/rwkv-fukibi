@@ -37,6 +37,9 @@ from rwkv_review.engine import EngineError  # noqa: E402
 from rwkv_review.session import DEFAULTS, Declined, Session  # noqa: E402
 from rwkv_review.session import _f32 as session_f32  # noqa: E402
 
+if engine.engine_mode() != engine.NATIVE:
+    sys.exit("test_library.py runs the engine as a program, without Qt (unset RWKV_USE_WASM). The WebAssembly engine's tests are test_wasm.py, and test_app.py with RWKV_USE_WASM=1.")
+
 EXPECTED = os.path.join(HERE, "expected_predictions.json")
 EXPECTED_MODELS = os.path.join(HERE, "expected_predictions_models.json")  # the same for every model the add-on carries
 checks = 0

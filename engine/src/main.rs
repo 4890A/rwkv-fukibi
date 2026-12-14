@@ -35,6 +35,13 @@ pub(crate) fn collect_memory() {
     }
 }
 
+/// Whether the caller has sent `cancel` for what is being worked on. (The
+/// WebAssembly engine, which has no thread to read its input meanwhile, asks
+/// its host instead: engine/wasm/src/lib.rs.)
+pub(crate) fn cancel_requested(cancel: &std::sync::atomic::AtomicUsize) -> bool {
+    cancel.load(std::sync::atomic::Ordering::Acquire) > 0
+}
+
 const USAGE: &str = "\
 rwkv-sim run --model WEIGHTS [--kind sm113] [--precision compact_lowrank] [--meta meta.json]
              [--day0 EPOCH_SECS] [--target 0.9] [--load STATE] [--input FILE]

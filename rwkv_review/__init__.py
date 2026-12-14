@@ -58,12 +58,13 @@ except ImportError:  # the anki library without the app (tests)
 
 if mw is not None:
     import threading
+    import time
 
     from aqt.qt import QAction, QTimer
     from aqt.utils import tooltip
 
     from . import calibration_window, cardinfo, deckoptions, first_run, fsrs_api, limits, models, patch, pending, preferences, prompts, reschedule, retrievability_cache, reviewer, scheduler_api, searches, settings, stats_graph
-    from .engine import binary_path
+    from .engine import WASM, engine_available, engine_mode
     from .session import Declined, Session, forget_saved_state
 
     _session: Session | None = None  # the one in use
@@ -80,6 +81,13 @@ if mw is not None:
     # middle of either: whatever is waiting to run on the main thread runs
     # when anything else is handed to it.)
     _hold = False
+    # The times the engine was started again without being asked to, after
+    # one that was lost soon after its own start (`_engine_lost`), and when
+    # the one in use was taken into use: by the clock that does not go back.
+    _came_back: list[float] = []
+    _in_use_since = 0.0
+    AGAIN_SOON = 60.0  # lost within so many seconds of its start: counted
+    AGAIN_WITHIN, AGAIN_TIMES = 600.0, 3  # so often in so many seconds, and then no more
     _model_question: Any = None  # that question's window, while it is open
     _progress: Any = None  # the window that says how far a build is
     _store: Any = None  # (I11) the stored predictions of the open collection
@@ -127,7 +135,7 @@ if mw is not None:
             _failed = True
             tooltip("RWKV review order needs the v3 scheduler.")
             return
-        if binary_path() is None:
+        if not engine_available():
             _failed = True
             tooltip("RWKV review order: no engine for this computer in the add-on.")
             return
@@ -145,7 +153,7 @@ if mw is not None:
                 mw.taskman.run_on_main(lambda: _progress_told(session, done_, total))
 
         def done(future: Any) -> None:
-            global _session, _pending, _declined, _failed
+            global _session, _pending, _declined, _failed, _in_use_since
             wanted = _pending is session  # not stopped meanwhile
             if wanted:
                 _pending = None
@@ -173,6 +181,7 @@ if mw is not None:
             if _recorder is not None:
                 session.recorder = _recorder.for_session(session)  # (I11) each answer's prediction, stored
             _session = session
+            _in_use_since = time.monotonic()
             session.on_full_pass = lambda: mw.taskman.run_on_main(lambda: _full_pass_done(session))
             patch.state.curve_told = False  # (RWKV-Curve has its model again)
             tooltip(prompts.RECOVERED if build == "recover" else prompts.READY)
@@ -565,9 +574,29 @@ if mw is not None:
 
     def _engine_lost(session: Any) -> None:
         status = session.status
-        mw.taskman.run_on_main(
-            lambda: tooltip(f"RWKV review order stopped ({status}). Anki's own order applies. Tools → RWKV review order… starts it again.", period=8000)
-        )
+
+        def told() -> None:
+            # The WebAssembly engine lives in a web view, which a phone's
+            # system ends or cuts off as it pleases (the app was in the
+            # background, memory was short): it is started again, from its
+            # saved state and the answers since. Not when it ran out of
+            # memory, which it would again. An engine that had run for a
+            # while is started again whenever that happens (every return
+            # from the background may be one); one lost soon after its
+            # start, which may be lost so every time, only a few times.
+            now = time.monotonic()
+            _came_back[:] = [at for at in _came_back if now - at < AGAIN_WITHIN]
+            soon = now - _in_use_since < AGAIN_SOON
+            if session is _session and engine_mode() == WASM and "out of memory" not in status.lower() and not (soon and len(_came_back) >= AGAIN_TIMES):
+                if soon:
+                    _came_back.append(now)
+                tooltip("RWKV review order: its engine stopped and is started again.", period=4000)
+                _stop()
+                _start()
+                return
+            tooltip(f"RWKV review order stopped ({status}). Anki's own order applies. Tools → RWKV review order… starts it again.", period=8000)
+
+        mw.taskman.run_on_main(told)
 
     def _curve_unavailable() -> None:
         # (told from the thread that asks for the next card)

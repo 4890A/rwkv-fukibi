@@ -243,7 +243,7 @@ def measure(folder: str) -> None:
             times.append(time.perf_counter() - started)
         print(f"deck list's counts: {median_range(times)}")
         # what the add-on does to the deck list's page
-        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"  # (whatever the shell says: no window on the screen)
         import anki.lang
 
         anki.lang.set_lang("en_US")

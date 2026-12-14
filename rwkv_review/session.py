@@ -9,6 +9,15 @@ list's counts on another; the model's start and the full prediction passes
 run in the background. `_busy` lets one of pick, start-up and close work at a
 time; `_lock` guards the predictions, which the background pass updates.
 
+With a WebAssembly engine (wasm_engine.py) the engine's answers are carried
+by the Qt main thread. Where that thread waits for another (`_busy`,
+`_starting_col`, a thread to end) it therefore keeps Qt's events going
+(`PumpLock`, `join_thread`, `wait_event`: plain waits with the engine as a
+program). An event delivered in such a wait can ask for the next card while
+one is being picked further down the stack: `_busy.reentered()` tells, and
+the calls that start on the main thread then leave the model out of it for
+that once (`pick` and the counts here, `patch.get_queued_cards`).
+
 The rules are the fork's queue builder's (rslib/src/scheduler/queue/builder:
 `gather_cards`, `gather_review_cards_by_rwkv_priority`, `build`; and
 `rwkv_review_score_eligibility`), applied to the predictions at hand:
@@ -54,6 +63,7 @@ import struct
 
 from . import history, models, settings
 from .engine import Engine, EngineError
+from .wasm_engine import PumpLock, join_thread, wait_event
 
 DEFAULTS = {
     "enabled": True,
@@ -166,6 +176,7 @@ class _LoadAhead:
         self._loaded = threading.Event()
         self._lock = threading.Lock()
         self._ok = False
+        self.reviews: int | None = None  # how many reviews the loaded state holds, by the engine
         self._dropped = False
         self._predicted = False
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -177,7 +188,7 @@ class _LoadAhead:
         try:
             assert engine is not None
             started = time.time()
-            engine.load(session.state_path)
+            self.reviews = engine.load(session.state_path).get("reviews")
             session.timings["load_state"] = time.time() - started
             self._ok = True
         except (EngineError, AssertionError):
@@ -193,26 +204,26 @@ class _LoadAhead:
             session.refresh_all()  # (on a thread of its own)
             running = session._pass_thread
         if running is not None:
-            running.join()
+            running.join()  # (not the main thread)
         self._predicted = session.full_pass_at != before
 
     def loaded(self) -> bool:
         """Waits until the load is done; whether it worked."""
-        self._loaded.wait()
+        wait_event(self._loaded)
         return self._ok
 
     def predicted(self) -> bool:
         """Waits until every candidate is predicted; whether that worked."""
-        self._thread.join()
+        join_thread(self._thread)
         return self._predicted and not self.session._pass_cancel.is_set()
 
     def drop(self) -> None:
         """Stops the predictions, if they are under way, and waits for the thread."""
-        self._loaded.wait()
+        wait_event(self._loaded)
         with self._lock:
             self._dropped = True
             self.session._pass_cancel.set()  # (the next pass clears it)
-        self._thread.join()
+        join_thread(self._thread)
 
 
 class Session:
@@ -275,8 +286,8 @@ class Session:
         self._recent_by_deck: dict[int, list[tuple[int, int]]] | None = None  # see _last_answers
         self._recent_k: int = 0
         self._collection_settings: tuple[float, settings.CollectionSettings] | None = None
-        self._busy = threading.RLock()
-        self._starting_col = threading.RLock()
+        self._busy = PumpLock()
+        self._starting_col = PumpLock()
         self.new_today: dict[int, int] = {}  # new cards studied today, per deck with its subdecks
         self.last_error = ""
         self._closed = False
@@ -374,7 +385,10 @@ class Session:
         assert self.engine is not None
         ids = [r.id for r in reviews]
         if ahead is not None:
-            held = self._held(meta, ids) if ahead.loaded() else 0
+            # (a state that is not the one its description is of, after a
+            # save that was cut short between the two files, does not count)
+            assert meta is not None  # (a load ahead is of a state with its description)
+            held = self._held(meta, ids) if ahead.loaded() and ahead.reviews == meta["count"] else 0
             if not held or held < len(ids):
                 ahead.drop()  # its predictions are not of the whole log
                 if not held:
@@ -497,8 +511,13 @@ class Session:
             if not same_model or count > len(ids) or _digest(ids[:count]) != meta["digest"]:
                 return 0
             started = time.time()
-            self.engine.load(self.state_path)
+            loaded = self.engine.load(self.state_path)
             self.timings["load_state"] = time.time() - started
+            if loaded.get("reviews") != count:
+                # not the state the description is of (a save cut short
+                # between the two files): the history is replayed
+                self.engine.reset()
+                return 0
             return self._held(meta, ids)
         except (OSError, ValueError, KeyError, EngineError):
             self.engine.reset()
@@ -1148,6 +1167,11 @@ class Session:
 
     # ---- predictions ------------------------------------------------------
 
+    def _join(self, thread: threading.Thread | None) -> None:
+        """Waits for a thread that asks the engine (see the top of this file)."""
+        if thread is not None and thread.is_alive():
+            join_thread(thread)
+
     def refresh_all(self, block: bool = False, only: Callable[[], list[int]] | None = None) -> None:
         """Predicts every candidate again and installs the predictions
         together when all are made: the queue is then as the fork rebuilds
@@ -1168,7 +1192,7 @@ class Session:
                         self._wanted_only = only
                     return
         if existing is not None and existing.is_alive():
-            existing.join()
+            self._join(existing)
         with self._lock:
             self._pass_cancel.clear()
             self._wanted = False
@@ -1256,13 +1280,11 @@ class Session:
             self._pass_thread = thread
         thread.start()
         if block:
-            thread.join()
+            self._join(thread)
 
     def wait_for_refresh(self) -> None:
         """Returns when no pass is running (the tests, and a queue that has run empty)."""
-        thread = self._pass_thread
-        if thread is not None and thread.is_alive():
-            thread.join()
+        self._join(self._pass_thread)
 
     def refresh_if_stale(self) -> None:
         if time.time() - self.scores_at > float(self.config["full_refresh_max_age_secs"]):
@@ -1818,12 +1840,18 @@ class Session:
         learning steps of a day or more, as the fork's queue has them. Sets
         `active` (whether RWKV-Instant orders this deck at all), `due_count`
         (the review count to show), `head_kind` and `main_left`."""
+        if self._busy.reentered():
+            # asked from inside a pick's wait for the engine (see the top of
+            # this file): the card that pick last chose, nothing worked out
+            return self._pick_cache[1] if self._pick_cache else None
         with self._busy:
             return self._pick(deck_id, deck_ids)
 
     def due_counts_for_reviewer(self, deck_id: int, deck_ids: list[int]) -> tuple[int, int] | None:
         """(capped review count, uncapped total due) for the reviewer's bottom bar
         after a background prediction refresh."""
+        if self._busy.reentered():
+            return None  # (the pick this was asked inside of sets the count)
         with self._busy:
             if not self.ready or self.engine is None:
                 return None
@@ -1836,6 +1864,8 @@ class Session:
         """The uncapped review count for `deck_id` (`deck_ids`: it and its
         subdecks), matching `pick()`'s `due_uncapped` without sorting the
         queue when sibling burying and daily minimums are not in play."""
+        if self._busy.reentered():
+            return None
         with self._busy:
             if not self.ready or self.engine is None:
                 return None
@@ -1988,7 +2018,7 @@ class Session:
                 # update before it says that nothing is left.
                 thread = self._pass_thread
                 if thread is not None and thread.is_alive():
-                    thread.join()
+                    self._join(thread)
                 else:
                     self.refresh_all(block=True)
                 choice = self._queue(deck_id, deck_ids, decks, rules, time.time())

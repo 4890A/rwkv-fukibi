@@ -47,7 +47,15 @@ const MODEL_TARGET_RETENTION: f32 = 0.9;
 const MODEL_MAX_INTERVAL_DAYS: u32 = 36_500;
 /// Reviews are added to the model state this many at a time (the app's
 /// replay step).
+#[cfg(not(target_arch = "wasm32"))]
 const REVIEW_BATCH: usize = 16_384;
+/// The WebAssembly engine's memory only ever grows, so what a batch needs
+/// while it is replayed stays held, and a phone's web view has little to
+/// give. Measured (20,000 cards, 160,000 reviews, `compact_lowrank`): 318 MiB
+/// held with batches of 16,384, 130 MiB with 4,096, 71 MiB with 1,024, in the
+/// same time.
+#[cfg(target_arch = "wasm32")]
+const REVIEW_BATCH: usize = 1_024;
 pub(crate) const QUERY_BATCH: usize = 2_048;
 /// Up to this many reviews added at once are kept so that each can be taken
 /// back: answers given while reviewing come one or two at a time.
@@ -80,6 +88,24 @@ const OPERATIONS: &[&str] = &[
     "forecast_instant_workload",
     "cancel",
 ];
+/// Requests the WebAssembly engine does not have: `checkpoint` and `restore`
+/// need SQLite, and the fork's instant forecast its queue builder; neither
+/// is built for it (engine/wasm). They are left out of what `hello` names
+/// and fail before anything is touched.
+#[cfg(target_arch = "wasm32")]
+const UNAVAILABLE: &[&str] = &["checkpoint", "restore", "forecast_instant_workload"];
+#[cfg(not(target_arch = "wasm32"))]
+const UNAVAILABLE: &[&str] = &[];
+
+/// The requests this engine answers.
+fn operations() -> Vec<&'static str> {
+    OPERATIONS
+        .iter()
+        .copied()
+        .filter(|op| !UNAVAILABLE.contains(op))
+        .collect()
+}
+
 /// What this engine can do beyond the requests it names: `predict_fields`,
 /// a `predict` asked for some of its values (`"fields"`), worked out from
 /// the question alone where those are curve recall, interval and S90.
@@ -950,7 +976,7 @@ impl Sim {
             "op": "hello",
             "protocol": PROTOCOL,
             "version": env!("CARGO_PKG_VERSION"),
-            "operations": OPERATIONS,
+            "operations": operations(),
             "capabilities": CAPABILITIES,
             "model": self.about,
             "curve": self.runtime.has_curve(),
@@ -970,7 +996,7 @@ impl Sim {
         let mut last = Instant::now();
         let mut first = true;
         move |current, total| {
-            if cancel.load(Ordering::Acquire) > 0 {
+            if crate::cancel_requested(cancel) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::Interrupted,
                     "cancelled",
@@ -990,7 +1016,7 @@ impl Sim {
         }
     }
 
-    fn handle(
+    pub(crate) fn handle(
         &mut self,
         line: &str,
         out: &mut dyn Write,
@@ -1004,6 +1030,9 @@ impl Sim {
         };
         fn read<'a, T: Deserialize<'a>>(line: &'a str) -> Result<T> {
             Ok(serde_json::from_str(line)?)
+        }
+        if UNAVAILABLE.contains(&op.as_ref()) {
+            bail!("{op} is not available in the WebAssembly engine");
         }
         match op.as_ref() {
             "review" => self.review(read(line)?).map(|_| None),
@@ -1033,6 +1062,11 @@ impl Sim {
                     });
                     if let Some(memory) = resident_memory() {
                         stats["memory"] = json!(memory);
+                    }
+                    // (how often the module's memory was made larger: engine/wasm/src/lib.rs)
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        stats["memory_grows"] = json!(crate::memory_grows());
                     }
                     Some(stats)
                 })
@@ -1078,7 +1112,7 @@ impl Sim {
             "forecast_instant_workload" => {
                 self.forecast_instant_workload(read(line)?, out).map(Some)
             }
-            other => bail!("unknown op {other:?}; one of {OPERATIONS:?}"),
+            other => bail!("unknown op {other:?}; one of {:?}", operations()),
         }
     }
 }
@@ -1139,7 +1173,15 @@ fn extract_op_fast(line: &str) -> Option<&str> {
     None
 }
 
+/// The memory the WebAssembly engine holds, in bytes. It only ever grows: what
+/// the engine gives back stays the module's, for it to use again.
+#[cfg(target_arch = "wasm32")]
+fn resident_memory() -> Option<u64> {
+    Some(core::arch::wasm32::memory_size::<0>() as u64 * 65_536)
+}
+
 /// The memory the process holds now, in bytes; known on Linux only.
+#[cfg(not(target_arch = "wasm32"))]
 fn resident_memory() -> Option<u64> {
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
         for line in status.lines() {
@@ -1159,6 +1201,8 @@ struct TempDir(PathBuf);
 
 impl Drop for TempDir {
     fn drop(&mut self) {
+        // (the WebAssembly engine never makes one: `beside_its_head`)
+        #[cfg(not(target_arch = "wasm32"))]
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -1194,6 +1238,7 @@ fn link_or_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// The fork looks for a model's answer-time head beside its weights, as
 /// `time_head.f32.bin`. Where the weights lie with other models' in one
 /// folder, weights and head are given to it in a folder of their own.
+#[cfg(not(target_arch = "wasm32"))]
 fn beside_its_head(weights: &Path, head: &Path, tag: &str) -> Result<(TempDir, PathBuf)> {
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1210,7 +1255,25 @@ fn beside_its_head(weights: &Path, head: &Path, tag: &str) -> Result<(TempDir, P
     Ok((guard, staged))
 }
 
-pub(crate) fn main(args: Args) -> Result<()> {
+/// The WebAssembly engine has no folder for temporary files: its host puts
+/// the head beside the weights itself.
+#[cfg(target_arch = "wasm32")]
+fn beside_its_head(_weights: &Path, _head: &Path, tag: &str) -> Result<(TempDir, PathBuf)> {
+    bail!("--{tag}-time-head is not available in the WebAssembly engine: put the head beside the weights, as time_head.f32.bin")
+}
+
+impl Sim {
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn finish(&mut self) -> Result<()> {
+        self.flush()?;
+        if let Some(out) = self.predictions.as_mut() {
+            out.flush()?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn open(args: &Args) -> Result<Sim> {
     let model_path = PathBuf::from(args.get("model").context("--model is needed")?);
     let (kind_name, kind) = model_kind(args.get("kind"), &model_path, "--kind")?;
     let precision_name = args.get("precision").unwrap_or("int8");
@@ -1300,7 +1363,7 @@ pub(crate) fn main(args: Args) -> Result<()> {
     };
     let cancel = Arc::new(AtomicUsize::new(0));
     let track_times = runtime.has_answer_time_head();
-    let mut sim = Sim {
+    Ok(Sim {
         initial_cache: runtime.cache_state(),
         runtime,
         model_key,
@@ -1327,8 +1390,14 @@ pub(crate) fn main(args: Args) -> Result<()> {
         store: None,
         dirty_cards: HashSet::new(),
         memorised: None,
-        cancel: cancel.clone(),
-    };
+        cancel,
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn main(args: Args) -> Result<()> {
+    let mut sim = open(&args)?;
+    let cancel = sim.cancel.clone();
     let stdout = std::io::stdout();
     let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
     let started = Instant::now();

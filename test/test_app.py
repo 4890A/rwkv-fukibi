@@ -1,6 +1,7 @@
 """The add-on in the real Anki application, without a display, on a made-up collection.
 
     python test_app.py
+    RWKV_USE_WASM=1 python test_app.py     the same on the WebAssembly engine
 
 Needs `pip install aqt` and the engines folder (see common.py). Anki is
 started on a profile of its own in a temporary folder, with the add-on and a
@@ -22,7 +23,11 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+# Without a display, whatever the shell says: a desktop session exports
+# QT_QPA_PLATFORM (wayland, xcb), and Anki would open its windows on the
+# screen and take the keyboard. RWKV_TEST_DISPLAY=1 leaves it, to watch a run.
+if os.environ.get("RWKV_TEST_DISPLAY") != "1":
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import common  # noqa: E402
 import synthetic  # noqa: E402
@@ -285,6 +290,13 @@ def main() -> None:
     check(all(a["card"] != gone["card"] for a in answers[gone["entries"] - 1 :]), "not later either")
     check(events["sync"]["same_session"] and events["sync"]["ready"], "a sync that changed nothing in the past leaves the model running")
     lost = events["engine_lost"]
+    if os.environ.get("RWKV_USE_WASM") == "1":
+        worker = events["worker_ended"]
+        check(worker["found_after"] < 15 and "stopped" in worker["error"], f"the WebAssembly engine's worker ended in the web view: the add-on finds out within seconds ({worker})")
+        check(worker["life_line"], "and the web view's worker had its life line open (what tells of a worker that ends in the middle of a request)")
+        back = events["came_back"]
+        again = events["started_again"]
+        check(back["times"] <= 1 and back["replayed"] is not None and back["replayed"] <= 40 and again["reviews"] - back["reviews"] == lost["revlog"] - back["revlog"], f"and starts the WebAssembly engine again by itself, from its saved state and the answers since ({back})")
     check(not lost["ready"] and lost["status"].startswith("stopped"), f"when the engine is lost the add-on stops ({lost['status']})")
     stock = [a for a in answers if not a["model"]]
     check(sum("ease" in a for a in stock) >= 2, f"and reviewing goes on in Anki's order ({len(stock)} cards)")

@@ -4,3 +4,4 @@ __pycache__/
 test-output/
 engine/anki
 engine/target/
+engine/wasm/target/

@@ -168,6 +168,10 @@ impl Sim {
 
     pub(crate) fn save(&mut self, path: &Path) -> Result<serde_json::Value> {
         self.flush()?;
+        // The program writes the fork's copy of all states. The WebAssembly
+        // engine, whose memory is never given back, has the states written
+        // one at a time (engine/wasm/stubs/anki/build.rs): the same bytes.
+        #[cfg(not(target_arch = "wasm32"))]
         let snapshot = self.runtime.warm_up_snapshot()?;
         let mut cards: Vec<(i64, CardInfo)> = self
             .book
@@ -183,12 +187,19 @@ impl Sim {
             cards,
         })?;
         let mut tmp_name = path.as_os_str().to_owned();
-        tmp_name.push(format!(".{}.partial", std::process::id()));
+        #[cfg(not(target_arch = "wasm32"))]
+        let pid = std::process::id();
+        #[cfg(target_arch = "wasm32")]
+        let pid = 1u32;
+        tmp_name.push(format!(".{pid}.partial"));
         let tmp_path = PathBuf::from(tmp_name);
         let write_result = (|| -> Result<()> {
             let mut out = BufWriter::with_capacity(1 << 20, File::create(&tmp_path)?);
             out.write_all(STATE_MAGIC)?;
             write_bytes(&mut out, &header)?;
+            #[cfg(target_arch = "wasm32")]
+            self.runtime.write_warm_up_states(&mut out)?;
+            #[cfg(not(target_arch = "wasm32"))]
             for states in [
                 &snapshot.card_states,
                 &snapshot.note_states,
@@ -201,6 +212,7 @@ impl Sim {
                     write_bytes(&mut out, state)?;
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
             match &snapshot.global_state {
                 Some(state) => {
                     out.write_all(&[1])?;
@@ -344,6 +356,11 @@ impl Sim {
         full: Option<bool>,
         durable: bool,
     ) -> Result<serde_json::Value> {
+        if cfg!(target_arch = "wasm32") {
+            // (before the file at `path` is looked at: one that is not this
+            // engine's would be removed)
+            bail!("checkpoint is not available in the WebAssembly engine");
+        }
         self.flush()?;
         let generation = self.generation();
         // One writer at a time; the one before may have been another file.
@@ -537,6 +554,9 @@ impl Sim {
 
     /// Reads the state back from the store at `path`.
     pub(crate) fn restore(&mut self, path: &Path) -> Result<serde_json::Value> {
+        if cfg!(target_arch = "wasm32") {
+            bail!("restore is not available in the WebAssembly engine");
+        }
         if !path.exists() {
             bail!("no state at {}", path.display());
         }

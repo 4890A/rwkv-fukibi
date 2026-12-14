@@ -129,7 +129,9 @@ def install(get_session: Callable[[], Any]) -> None:
         state.uncapped = None
         if tree is None:
             return tree
-        if session is None or not session.ready:
+        if session is None or not session.ready or session._busy.reentered():
+            # (the last: asked from inside another call's wait for a
+            # WebAssembly engine, see session.py: Anki's counts for this once)
             _record_plain_uncapped(self.col, tree)
             return tree
         try:
@@ -160,6 +162,11 @@ def install(get_session: Callable[[], Any]) -> None:
         if not session.ready:
             # Anki's order while the model is not there; the fork's answering
             # rules need no model
+            return _with_rules(self.col, session, _ask_anki(self, fetch_limit, intraday_learning_only))
+        if session._busy.reentered():
+            # Asked from inside another call's wait for a WebAssembly engine
+            # (session.py, at the top): Anki's order for this once, rather
+            # than a pick in the middle of a pick.
             return _with_rules(self.col, session, _ask_anki(self, fetch_limit, intraday_learning_only))
         started = time.time()
         try:
@@ -684,6 +691,8 @@ def _apply_curve(col: Any, session: Any, entry: Any) -> bool:
     else:
         target = float(conf.get("desiredRetention", 0.9))
     spec = {"card": int(card.id), "note": int(card.note_id), "deck": home, "preset": int(conf.get("id", 1)), "state": kind}
+    if session._busy.reentered():
+        return False  # (inside another call's wait for the engine: Anki's states for this once)
     with session._busy:
         session.sync()  # the engine has every answer before it is asked
         engine = session.engine

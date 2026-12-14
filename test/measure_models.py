@@ -53,7 +53,7 @@ def main() -> None:
         state_dir = os.path.join(WORK, "state-" + kind)
         session = Session(col, state_dir, {"model": kind})
         session.start()
-        pid = session.engine._proc.pid
+        pid = session.engine._proc.pid if session.engine._proc is not None else 0  # (0: a WebAssembly engine, which has no process of its own)
         cards = sorted(session.cards)  # every card in the review queue
         times = []
         for _ in range(5):

@@ -8,7 +8,6 @@
 
 use std::cell::RefCell;
 use std::io::Write;
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use anki::deckconfig::ReviewCardOrder;
@@ -692,7 +691,7 @@ impl Sim {
         let out = RefCell::new(out);
         let mut last = Instant::now();
         let mut progress = |current: u32, total: u32| -> std::io::Result<()> {
-            if cancel.load(Ordering::Acquire) > 0 {
+            if crate::cancel_requested(&cancel) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::Interrupted,
                     "cancelled",
@@ -712,7 +711,7 @@ impl Sim {
         };
         let cancel_day = self.cancel.clone();
         let mut day_progress = |path: u32, day: u32, values: [f32; 5]| -> std::io::Result<()> {
-            if cancel_day.load(Ordering::Acquire) > 0 {
+            if crate::cancel_requested(&cancel_day) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::Interrupted,
                     "cancelled",

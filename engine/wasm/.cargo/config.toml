@@ -1,0 +1,7 @@
+# For `cargo build --release` run in this folder. engine/build.sh, which runs
+# cargo from engine/, gives the same on its command line.
+[build]
+target = "wasm32-wasip1"
+
+[target.wasm32-wasip1]
+rustflags = ["-C", "target-feature=+simd128"]

@@ -5,6 +5,7 @@
 #
 # The engines folder is the content of the branch engines:
 #   rwkv-sim-<system>-<cpu>[.exe]  the engine (engine/), built by .github/workflows/engines.yml
+#   rwkv-sim-wasm.wasm             the same as WebAssembly, for systems that start no programs
 #   sm113.bin sm130io.bin sm99.bin the Instant models of Small, Tiny and Big,
 #   sm118.bin sm130th.bin          the two-head models of Small and Tiny,
 #   sm92.bin                       preserved legacy Small two-head model,
