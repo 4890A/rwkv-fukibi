@@ -12,6 +12,7 @@ See [WEIGHTS-NOTICE.md](WEIGHTS-NOTICE.md) for terms governing the trained model
 | `rwkv-sim-windows-x86_64.exe` | `x86_64-pc-windows-gnu` |
 | `rwkv-sim-macos-aarch64` | `aarch64-apple-darwin` (ad-hoc signed) |
 | `rwkv-sim-macos-x86_64` | `x86_64-apple-darwin` (ad-hoc signed) |
+| `rwkv-sim-wasm.wasm` | `wasm32-wasip1` (`+simd128`) |
 
 ## Weights & Answer-Time Heads
 
