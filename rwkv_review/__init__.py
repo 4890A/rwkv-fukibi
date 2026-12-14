@@ -739,7 +739,7 @@ if mw is not None:
     def _show_window() -> None:
         from .dialog import Dialog
 
-        Dialog(lambda: _session, _restart, __name__, _build_cache, _presets_changed).exec()
+        Dialog(lambda: _session, _restart, __name__, _build_cache, _presets_changed, _state_dir).exec()
 
     patch.install(lambda: _session)
     cardinfo.install(lambda: _session, lambda: _pending is not None, _default_on)

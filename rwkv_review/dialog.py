@@ -13,10 +13,13 @@ from typing import Any, Callable
 
 from aqt import mw
 from aqt.qt import (
+    QApplication,
     QDialog,
     QDialogButtonBox,
+    QFontDatabase,
     QHBoxLayout,
     QLabel,
+    QPlainTextEdit,
     QPushButton,
     Qt,
     QVBoxLayout,
@@ -24,7 +27,7 @@ from aqt.qt import (
 )
 from aqt.utils import showInfo, tooltip
 
-from . import calibration_window, deckoptions, engine, first_run, patch, settings
+from . import calibration_window, deckoptions, diagnostics, engine, first_run, patch, settings
 
 SETTINGS_ARE = {
     "fork": (
@@ -49,14 +52,16 @@ class Dialog(QDialog):
         addon: str,
         build_cache: Callable[[], None] | None = None,
         on_presets_changed: Callable[[], None] | None = None,
+        get_state_dir: Callable[[], str | None] | None = None,
     ) -> None:
         super().__init__(mw)
-        self.get_session, self.restart, self.addon, self._build_cache, self._on_presets_changed = (
+        self.get_session, self.restart, self.addon, self._build_cache, self._on_presets_changed, self._get_state_dir = (
             get_session,
             restart,
             addon,
             build_cache,
             on_presets_changed,
+            get_state_dir,
         )
         self.setWindowTitle("RWKV review order")
         self.resize(640, 360)
@@ -106,6 +111,10 @@ class Dialog(QDialog):
         options.setToolTip("Opens the options of the deck selected, with the RWKV settings.")
         options.clicked.connect(self.deck_options)
         buttons.addButton(options, QDialogButtonBox.ButtonRole.ActionRole)
+        diag = QPushButton("Diagnostics\u2026")
+        diag.setToolTip("Shows a privacy-safe diagnostic summary (no card text or deck names) that can be copied for bug reports.")
+        diag.clicked.connect(self.show_diagnostics)
+        buttons.addButton(diag, QDialogButtonBox.ButtonRole.ActionRole)
         close = buttons.addButton(QDialogButtonBox.StandardButton.Close)
         close.clicked.connect(self.reject)
         layout.addWidget(buttons)
@@ -204,6 +213,46 @@ class Dialog(QDialog):
             return
         calibration_window.start(session.recall_model, session.config["precision"])
         self.reject()
+
+    def show_diagnostics(self) -> None:
+        """Shows a privacy-safe diagnostic report with a Copy button."""
+        config = mw.addonManager.getConfig(self.addon) or {}
+        profile = mw.pm.profile if getattr(mw, "pm", None) is not None else None
+        state_dir = self._get_state_dir() if self._get_state_dir is not None else None
+        text = diagnostics.collect(
+            col=mw.col,
+            profile=profile,
+            session=self.get_session(),
+            config=config,
+            state_dir=state_dir,
+        )
+        box = QDialog(self)
+        box.setWindowTitle("RWKV review order — Diagnostics")
+        box.resize(700, 480)
+        lay = QVBoxLayout(box)
+        note = QLabel("Privacy-safe summary (no card contents, deck names, or preset names). Copy and paste when reporting issues.")
+        note.setWordWrap(True)
+        lay.addWidget(note)
+        view = QPlainTextEdit(box)
+        view.setReadOnly(True)
+        view.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        view.setPlainText(text)
+        lay.addWidget(view, 1)
+        btns = QDialogButtonBox(box)
+        copy_btn = QPushButton("Copy to clipboard", box)
+
+        def copy_text() -> None:
+            cb = QApplication.clipboard()
+            if cb is not None:
+                cb.setText(text)
+            tooltip("RWKV diagnostics copied to clipboard.", parent=box)
+
+        copy_btn.clicked.connect(copy_text)
+        btns.addButton(copy_btn, QDialogButtonBox.ButtonRole.ActionRole)
+        close_btn = btns.addButton(QDialogButtonBox.StandardButton.Close)
+        close_btn.clicked.connect(box.accept)
+        lay.addWidget(btns)
+        box.exec()
 
 
 show_calibration = calibration_window.show_calibration
