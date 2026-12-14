@@ -37,6 +37,8 @@ from rwkv_review.engine import EngineError  # noqa: E402
 from rwkv_review.session import DEFAULTS, Declined, Session  # noqa: E402
 from rwkv_review.session import _f32 as session_f32  # noqa: E402
 
+REAL_DAY0 = history.day0
+
 if engine.engine_mode() != engine.NATIVE:
     sys.exit("test_library.py runs the engine as a program, without Qt (unset RWKV_USE_WASM). The WebAssembly engine's tests are test_wasm.py, and test_app.py with RWKV_USE_WASM=1.")
 
@@ -5502,59 +5504,68 @@ def statistics(path: str, info: dict) -> None:
     small = Collection(small_path)
     keep = set(small.db.list("select id from cards where did in (select id from decks where name like 'Beta%') order by id limit 150"))
     small.remove_cards_and_orphaned_notes([cid for cid in small.db.list("select id from cards") if cid not in keep])
-    context = memorised.Context(small, "sm113", precision, folder)
-    scheduler_api.configure(get_col=lambda mw: small, get_model=lambda c: ("sm113", precision), get_state_dir=lambda: folder)
-    small_stub = type("MainWindow", (), {"col": small})()
-    ident = module.rwkv_memorised_history_identity(small_stub)
-    check(json.loads(ident)["reviewCount"] == len(history.reviews(small)) and module.rwkv_memorised_history_identity(small_stub) == ident, "(I12) the identity of the history, the same while nothing changes")
-    shown = sorted(keep)[:60]
-    started = time.time()
-    module.start_rwkv_memorised_history(small_stub, shown)
-    check(scheduler_api.jobs.wait(600), "a run in the background")
-    full_seconds = time.time() - started
-    progress = module.rwkv_memorised_history_progress()
-    result = module.rwkv_memorised_history_result()
-    small_reviews = history.reviews(small)
-    first = {}
-    for r in small_reviews:
-        first.setdefault(r.card, (r.id // 1000 - synthetic.DAY0) // 86_400)
-    today = small.sched.today
-    check(progress["phase"] == "complete" and progress["done"] and result.complete and result.identity == ident and result.last_day == today and result.first_day == min(first.values()), f"complete, from the first review's day to today ({progress['phase']}, {result.first_day}–{result.last_day})")
-    check(sorted(c.card_id for c in result.cards) == sorted(first) and all(c.start_day == first[c.card_id] and len(c.values) == 2 * (today - c.start_day + 1) for c in result.cards) and result.total == sum(today - d + 1 for d in first.values()) == progress["total"] == progress["current"], "a value for every card on every day from its first review")
-    direct = engine.memorised_history(small_reviews, history.deck_presets(small), "sm113", precision, synthetic.DAY0, folder, today)
-    check(all(c.values == direct.cards[c.card_id][2].tobytes() for c in result.cards), "the engine's day-by-day replay, as it is checked against the fork's inputs")
-    sums, by_note, counts = memorised.aggregate(result, frozenset(shown))
-    check(progress["retrievabilityByDay"] == sums and progress["cardCountByDay"] == counts and len(sums) == today - result.first_day + 1 and counts[-1] == len([c for c in shown if c in first]), "the shown cards' sums by day, as the fork's progress has them")
-    check(sse.keep_and_load(module, result) == result, "a result kept as Search Stats Extended keeps it reads back the same")
-    # stopped and continued
-    module.start_rwkv_memorised_history(small_stub, shown[:30])
-    waited = time.time()
-    while module.rwkv_memorised_history_progress().get("completedThroughDay") is None and time.time() - waited < 60:
-        time.sleep(0.005)
-    module.cancel_rwkv_memorised_history()
-    check(scheduler_api.jobs.wait(120), "a run stops when cancelled")
-    stopped = module.rwkv_memorised_history_result()
-    progress = module.rwkv_memorised_history_progress()
-    check(progress["phase"] == "cancelled" and stopped is not None and not stopped.complete and stopped.completed_through_day is not None and stopped.completed_through_day < today and module.rwkv_memorised_history_checkpoint() == stopped, f"cancelled: what is done is a checkpoint ({stopped.completed_through_day if stopped else None})")
-    module.start_rwkv_memorised_history(small_stub, shown[:30], sse.keep_and_load(module, stopped))
-    check(scheduler_api.jobs.wait(600), "continued from the checkpoint")
-    resumed = module.rwkv_memorised_history_result()
-    check(scheduler_api.jobs.timings.get("continued_after") == stopped.completed_through_day, "the days done are not asked about again")
-    check(resumed.complete and resumed.cards == result.cards, "and the values are those of a run without a stop")
-    # a new answer: the complete result is gone on from the day before
-    small.decks.select(info["decks"]["Beta"])
-    top = small.sched.get_queued_cards().cards[0]
-    answer(small, top, CardAnswer.GOOD)
-    new_ident = module.rwkv_memorised_history_identity(small_stub)
-    check(new_ident != ident, "an answer changes the identity: the kept result is not current")
-    module.start_rwkv_memorised_history(small_stub, shown, result)
-    check(scheduler_api.jobs.wait(600), "a run that goes on from the kept result")
-    grown = module.rwkv_memorised_history_result()
-    fresh = engine.memorised_history(history.reviews(small), history.deck_presets(small), "sm113", precision, synthetic.DAY0, folder, today)
-    check(scheduler_api.jobs.timings.get("continued_after") == today - 1, f"the days before today's answer are kept, not asked about again ({scheduler_api.jobs.timings.get('continued_after')}, today {today})")
-    check(grown.complete and all(c.values == fresh.cards[c.card_id][2].tobytes() for c in grown.cards) and len(grown.cards) == len(fresh.cards), "and gives the values of a full run")
-    small.close()
-    store.close()
+    # Use the collection's real day0 here: answer() below writes a revlog row at
+    # wall-clock time while memorised.compute() asks up to small.sched.today.
+    # Between 20:00 and 04:00 UTC synthetic.DAY0 is a day ahead of sched.today.
+    saved_day0 = history.day0
+    history.day0 = REAL_DAY0
+    try:
+        small_day0 = history.day0(small)
+        context = memorised.Context(small, "sm113", precision, folder)
+        scheduler_api.configure(get_col=lambda mw: small, get_model=lambda c: ("sm113", precision), get_state_dir=lambda: folder)
+        small_stub = type("MainWindow", (), {"col": small})()
+        ident = module.rwkv_memorised_history_identity(small_stub)
+        check(json.loads(ident)["reviewCount"] == len(history.reviews(small)) and module.rwkv_memorised_history_identity(small_stub) == ident, "(I12) the identity of the history, the same while nothing changes")
+        shown = sorted(keep)[:60]
+        started = time.time()
+        module.start_rwkv_memorised_history(small_stub, shown)
+        check(scheduler_api.jobs.wait(600), "a run in the background")
+        full_seconds = time.time() - started
+        progress = module.rwkv_memorised_history_progress()
+        result = module.rwkv_memorised_history_result()
+        small_reviews = history.reviews(small)
+        first = {}
+        for r in small_reviews:
+            first.setdefault(r.card, (r.id // 1000 - small_day0) // 86_400)
+        today = small.sched.today
+        check(progress["phase"] == "complete" and progress["done"] and result.complete and result.identity == ident and result.last_day == today and result.first_day == min(first.values()), f"complete, from the first review's day to today ({progress['phase']}, {result.first_day}–{result.last_day})")
+        check(sorted(c.card_id for c in result.cards) == sorted(first) and all(c.start_day == first[c.card_id] and len(c.values) == 2 * (today - c.start_day + 1) for c in result.cards) and result.total == sum(today - d + 1 for d in first.values()) == progress["total"] == progress["current"], "a value for every card on every day from its first review")
+        direct = engine.memorised_history(small_reviews, history.deck_presets(small), "sm113", precision, small_day0, folder, today)
+        check(all(c.values == direct.cards[c.card_id][2].tobytes() for c in result.cards), "the engine's day-by-day replay, as it is checked against the fork's inputs")
+        sums, by_note, counts = memorised.aggregate(result, frozenset(shown))
+        check(progress["retrievabilityByDay"] == sums and progress["cardCountByDay"] == counts and len(sums) == today - result.first_day + 1 and counts[-1] == len([c for c in shown if c in first]), "the shown cards' sums by day, as the fork's progress has them")
+        check(sse.keep_and_load(module, result) == result, "a result kept as Search Stats Extended keeps it reads back the same")
+        # stopped and continued
+        module.start_rwkv_memorised_history(small_stub, shown[:30])
+        waited = time.time()
+        while module.rwkv_memorised_history_progress().get("completedThroughDay") is None and time.time() - waited < 60:
+            time.sleep(0.005)
+        module.cancel_rwkv_memorised_history()
+        check(scheduler_api.jobs.wait(120), "a run stops when cancelled")
+        stopped = module.rwkv_memorised_history_result()
+        progress = module.rwkv_memorised_history_progress()
+        check(progress["phase"] == "cancelled" and stopped is not None and not stopped.complete and stopped.completed_through_day is not None and stopped.completed_through_day < today and module.rwkv_memorised_history_checkpoint() == stopped, f"cancelled: what is done is a checkpoint ({stopped.completed_through_day if stopped else None})")
+        module.start_rwkv_memorised_history(small_stub, shown[:30], sse.keep_and_load(module, stopped))
+        check(scheduler_api.jobs.wait(600), "continued from the checkpoint")
+        resumed = module.rwkv_memorised_history_result()
+        check(scheduler_api.jobs.timings.get("continued_after") == stopped.completed_through_day, "the days done are not asked about again")
+        check(resumed.complete and resumed.cards == result.cards, "and the values are those of a run without a stop")
+        # a new answer: the complete result is gone on from the day before
+        small.decks.select(info["decks"]["Beta"])
+        top = small.sched.get_queued_cards().cards[0]
+        answer(small, top, CardAnswer.GOOD)
+        new_ident = module.rwkv_memorised_history_identity(small_stub)
+        check(new_ident != ident, "an answer changes the identity: the kept result is not current")
+        module.start_rwkv_memorised_history(small_stub, shown, result)
+        check(scheduler_api.jobs.wait(600), "a run that goes on from the kept result")
+        grown = module.rwkv_memorised_history_result()
+        fresh = engine.memorised_history(history.reviews(small), history.deck_presets(small), "sm113", precision, small_day0, folder, today)
+        check(scheduler_api.jobs.timings.get("continued_after") == today - 1, f"the days before today's answer are kept, not asked about again ({scheduler_api.jobs.timings.get('continued_after')}, today {today})")
+        check(grown.complete and all(c.values == fresh.cards[c.card_id][2].tobytes() for c in grown.cards) and len(grown.cards) == len(fresh.cards), "and gives the values of a full run")
+    finally:
+        history.day0 = saved_day0
+        small.close()
+        store.close()
     print(f"memorised history: {len(first)} cards, {result.total} values in {full_seconds:.1f} s; stored predictions checked")
 
 
