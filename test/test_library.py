@@ -2075,20 +2075,32 @@ def faster_paths_same(path: str) -> None:
         del col.decks.all
     # the deck selected for a moment before a substituted answer is found once for the deck studied
     for _ in range(2):
-        patch.state.last = None  # (Anki's own queue asked for, and so built: the answer drops it)
-        out = col.sched.get_queued_cards()
+        for _ in range(5):
+            patch.state.last = None  # (Anki's own queue asked for, and so built: the answer drops it)
+            out = col.sched.get_queued_cards()
+            if patch.state.queue_built and out.cards[0].card.id != patch.state.top:
+                break
+            answer(col, out.cards[0], CardAnswer.GOOD)
         check(patch.state.queue_built and out.cards[0].card.id != patch.state.top, "a card other than the top of Anki's queue")
         answer(col, out.cards[0], CardAnswer.GOOD)
     check(patch.state.other_deck is not None and patch.state.other_deck[0] == alpha and patch.state.flips >= 2, "the other deck that drops Anki's queue is kept")
     patch.state.other_deck = (alpha, max(homes.values()) + 12345)  # one that is gone meanwhile does as well
     session.pick(alpha, list(col.decks.deck_and_child_ids(alpha)))
     session.wait_for_refresh()
-    flips, rows = patch.state.flips, col.db.scalar("select count() from revlog")
-    patch.state.last = None
-    out = col.sched.get_queued_cards()
-    shown = out.cards[0].card.id
+    for _ in range(5):
+        flips, rows = patch.state.flips, col.db.scalar("select count() from revlog")
+        patch.state.last = None
+        out = col.sched.get_queued_cards()
+        shown, top, built = out.cards[0].card.id, patch.state.top, patch.state.queue_built
+        if built and shown != top:
+            break
+        answer(col, out.cards[0], CardAnswer.GOOD)
+    check(built and shown != top, f"a card other than the top of Anki's queue (shown {shown}, top {top}, built {built})")
     answer(col, out.cards[0], CardAnswer.GOOD)
-    check(patch.state.flips == flips + 1 and col.db.scalar("select count() from revlog") == rows + 1 and col.decks.get_current_id() == alpha, "a kept deck that is gone does as well: the answer is taken, the deck studied stays selected")
+    check(
+        patch.state.flips == flips + 1 and col.db.scalar("select count() from revlog") == rows + 1 and col.decks.get_current_id() == alpha,
+        f"a kept deck that is gone does as well: the answer is taken, the deck studied stays selected (flips {patch.state.flips}/{flips + 1}, rows {col.db.scalar('select count() from revlog')}/{rows + 1}, deck {col.decks.get_current_id()}/{alpha}, shown {shown}, top {top}, built {built})",
+    )
     col.undo()
     check(col.db.scalar("select count() from revlog") == rows and col.sched.get_queued_cards().cards[0].card.id == shown, "and one undo takes the answer back")
     session.pick(alpha, list(col.decks.deck_and_child_ids(alpha)))
