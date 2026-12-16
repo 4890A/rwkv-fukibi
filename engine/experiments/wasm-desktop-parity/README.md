@@ -94,3 +94,59 @@ To try the patches, apply `0002` and `0003-portable-libm-math.patch` in
 then build both again (`make_native.py` copies the patched stubs). Add the
 `predictions` option (a file in the preopened directory for `host.mjs`) and
 `compare.py --predictions` finds the first review where two engines part.
+
+## Matching Windows from the WebAssembly side alone (feasibility probe)
+
+The desktop cannot be changed, so the WebAssembly engine would have to compute
+what the desktop computes: the x86 FMA kernels (`0002`) and Microsoft UCRT's
+maths functions, bit for bit.
+
+**Which functions.** Counting calls during a full replay of the collection
+above (SM113, `compact_lowrank`), and swapping one function at a time from
+UCRT to the `libm` crate in the native build:
+
+| Function | Calls in a full replay | Recall equal to the desktop after swapping it alone |
+| --- | --- | --- |
+| `expf` | 1,280,300,994 | 0 of 8,790 cards |
+| `log1pf` | 254,200,960 | 1 of 8,790 |
+| `tanhf` | 15,887,560 | 0 of 8,790 |
+| `sinf`, `cosf` | 4,888,480 each | 0 and 1 of 8,790 |
+| `logf` | 3,286,198 | 0 of 8,790 |
+| `powf` and every `f64` function | 0 | — |
+
+All six matter; no double-precision function is used.
+
+**Does UCRT depend on the CPU?** Yes: with `_set_FMA3_enable(0)` UCRT's
+`logf`, `log1pf` and `tanhf` return other bits for some inputs (139, 65 and
+5,622 of 5 million); `expf`, `sinf`, `cosf` and `powf` do not. A copy must
+follow the FMA3 path, which every desktop CPU of the last decade takes.
+
+**Can UCRT be reproduced?** UCRT's x64 maths comes from AMD's LibM, which AMD
+publishes (aocl-libm-ose, BSD-3). `ucrt-probe/` ports three of the six to
+portable Rust and compares them with this machine's `ucrtbase.dll`
+(10.0.26100.9711, Windows 11 26200) on all 2^32 inputs:
+
+| Function | Source ported | Inputs that differ from UCRT |
+| --- | --- | --- |
+| `expf` | `src/isa/avx2/gas/expf_fma3.S`, with UCRT's subnormal results below AMD's cut-off | 0 |
+| `logf` | `src/isa/avx2/masm/logf_fma3.asm`, without its `x == e` shortcut (the GAS version of the same name is a different algorithm: 72 million differ) | 0 |
+| `tanhf` | `src/ref/tanhf.c` (its `WINDOWS` branches), fusing the multiply-adds the FMA3 build fuses (found by searching the 2^10 choices) | 0 |
+| `log1pf`, `sinf`, `cosf` | not yet; AMD publishes `*_fma3.asm` for each | — |
+
+**Cost.** The ports compute in double precision with fused multiply-adds,
+which WebAssembly does in software. Measured in Node, per call: `expf` 36.8 ns
+(the current musl `expf`: 3.8 ns), `logf` 9.3 ns. With 1.28 billion `expf`
+calls a full replay of that collection would take about 40 s longer on this PC,
+on top of the matrix FMA (`0002`: 31 s to 3 min 15 s); a phone is slower still.
+Reviews and queries call these far fewer times. Exact software FMA can likely
+be made several times faster than the generic `fmaf`/`fma` (the products are
+exact in a wider format).
+
+**Limits.** The copy would equal Windows x64 desktops with FMA3 on this UCRT;
+Microsoft may change these functions in an update (checkable with the probe),
+and a Mac running the fork computes differently again.
+
+**Still to do before it is proven end to end:** port `log1pf`, `sinf` and
+`cosf` and check them the same way; route the engine's six calls to the ports
+in the WebAssembly build (as `0003` routes them to `libm`); with `0002`,
+compare a full WebAssembly replay with the desktop, card for card.
