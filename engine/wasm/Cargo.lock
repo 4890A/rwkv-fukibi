@@ -17,6 +17,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tracing",
+ "ucrt-math",
 ]
 
 [[package]]
@@ -465,6 +466,10 @@ dependencies = [
 
 [[package]]
 name = "tracing"
+version = "0.1.0"
+
+[[package]]
+name = "ucrt-math"
 version = "0.1.0"
 
 [[package]]

@@ -263,6 +263,137 @@ fn without_threads(name: &str, source: &str, in_turn: &str) -> String {
     patched
 }
 
+// ---- Windows arithmetic -----------------------------------------------------
+//
+// The fork's desktop app on Windows x64 computes the model with the x86
+// kernels below (fused multiply-adds) and with Microsoft UCRT's maths
+// functions; WebAssembly would compute it with a separate multiply and add
+// and with musl's functions, which differ in last bits, and the RWKV state
+// carries every such bit into later predictions. So that the WebAssembly
+// engine predicts what the desktop app predicts, bit for bit:
+//
+//  - MATHS: every `.exp()`, `.ln()`, `.ln_1p()`, `.tanh()`, `.sin()` and
+//    `.cos()` of the fork's RWKV code goes to this crate's `UcrtMath`
+//    (src/lib.rs: ucrt-math, equal to UCRT on every f32 input);
+//  - KERNELS: the WebAssembly fallbacks of the kernels the fork writes for
+//    x86-64 with AVX2/FMA compute what those compute: a fused multiply-add
+//    on every element of a complete eight-float vector, a separate multiply
+//    and add on the rest, and their order of accumulation.
+
+/// The maths methods sent to `UcrtMath`.
+const MATHS: [&str; 6] = ["exp", "ln", "ln_1p", "tanh", "sin", "cos"];
+
+/// How many calls of MATHS each file of the fork's RWKV code has (outside
+/// its *_tests.rs and *bench*.rs files), at engine/CORE_COMMIT: a file that
+/// has other numbers stops the build, so a change of the fork's maths is
+/// looked at rather than missed.
+const MATHS_CALLS: [(&str, usize); 9] = [
+    ("answer_time.rs", 17),
+    ("answer_time_recal.rs", 7),
+    ("bulk.rs", 2),
+    ("engine.rs", 50),
+    ("fused_packed.rs", 2),
+    ("instant_forecast_sampling.rs", 4),
+    ("packed_weights.rs", 1),
+    ("runtime.rs", 5),
+    ("session_inputs.rs", 5),
+];
+
+/// (the file, the fork's text, what WebAssembly computes in its place)
+const KERNELS: [(&str, &str, &str); 3] = [
+    (
+        "engine.rs",
+        r#"#[cfg(all(not(target_arch = "aarch64"), not(target_arch = "x86_64")))]
+#[inline(always)]
+fn add_scaled_in_place_arch(out: &mut [f32], weights: &[f32], scale: f32) {
+    add_scaled_in_place_scalar(out, weights, scale)
+}
+"#,
+        r#"#[cfg(all(not(target_arch = "aarch64"), not(target_arch = "x86_64")))]
+#[inline(always)]
+fn add_scaled_in_place_arch(out: &mut [f32], weights: &[f32], scale: f32) {
+    let _ = add_scaled_in_place_scalar;
+    crate::add_scaled_fused8(out, weights, scale) // (as add_scaled_in_place_avx2_fma)
+}
+"#,
+    ),
+    (
+        "engine.rs",
+        r#"#[cfg(all(not(target_arch = "aarch64"), not(target_arch = "x86_64")))]
+#[inline(always)]
+fn dot_product_arch(left: &[f32], right: &[f32]) -> f32 {
+    dot_product_scalar(left, right)
+}
+"#,
+        r#"#[cfg(all(not(target_arch = "aarch64"), not(target_arch = "x86_64")))]
+#[inline(always)]
+fn dot_product_arch(left: &[f32], right: &[f32]) -> f32 {
+    let _ = dot_product_scalar;
+    crate::dot_fused8(left, right) // (as dot_product_avx2_fma)
+}
+"#,
+    ),
+    (
+        "fused_packed.rs",
+        r#"                    #[cfg(target_arch = "x86_64")]
+                    if super::x86_avx2_fma_available() && output < self.output / 8 * 8 {
+                        *value = weight.mul_add(activation, *value);
+                        continue;
+                    }
+"#,
+        r#"                    #[cfg(target_arch = "x86_64")]
+                    if super::x86_avx2_fma_available() && output < self.output / 8 * 8 {
+                        *value = weight.mul_add(activation, *value);
+                        continue;
+                    }
+                    // (WebAssembly: as x86-64 with AVX2/FMA)
+                    #[cfg(target_arch = "wasm32")]
+                    if output < self.output / 8 * 8 {
+                        *value = crate::fma_f32(weight, activation, *value);
+                        continue;
+                    }
+"#,
+    ),
+];
+
+/// `source` computing what Windows x64 computes: MATHS and KERNELS above.
+fn with_windows_arithmetic(name: &str, source: String) -> String {
+    let stop = |what: String| -> ! {
+        panic!(
+            "engine/wasm/stubs/anki/build.rs: {what} in the fork's rslib/src/rwkv/{name}. \
+             The fork's source has changed (engine/CORE_COMMIT): bring MATHS_CALLS and \
+             KERNELS in this file up to date, and check the WebAssembly engine against \
+             Windows again (engine/wasm/ucrt-math, docs/TECHNICAL.md)."
+        )
+    };
+    let mut source = source;
+    for (file, theirs, ours) in KERNELS {
+        if file == name {
+            if source.matches(theirs).count() != 1 {
+                stop(format!("expected exactly one of the kernel `{}`", theirs.lines().nth(2).unwrap_or(theirs).trim()));
+            }
+            source = source.replacen(theirs, ours, 1);
+        }
+    }
+    if name.ends_with("_tests.rs") || name.contains("bench") {
+        return source;
+    }
+    let mut calls = 0;
+    for function in MATHS {
+        let call = format!(".{function}()");
+        calls += source.matches(&call).count();
+        source = source.replace(&call, &format!(".ucrt_{function}()"));
+    }
+    let expected = MATHS_CALLS.iter().find(|(file, _)| *file == name).map_or(0, |(_, n)| *n);
+    if calls != expected {
+        stop(format!("{calls} maths calls (.exp() .ln() .ln_1p() .tanh() .sin() .cos()) where {expected} were expected"));
+    }
+    if calls > 0 {
+        source.push_str("\n#[allow(unused_imports)]\nuse crate::UcrtMath as _;\n");
+    }
+    source
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let src_dir = manifest_dir.join("../../../anki/rslib/src/rwkv");
@@ -304,11 +435,11 @@ fn main() {
         } else if let Some((_, in_turn)) = SWEEPS.iter().find(|(file, _)| *file == name_str) {
             let source = fs::read_to_string(&path).unwrap();
             let patched = stopped_by_the_day(name_str, &without_threads(name_str, &source, in_turn));
-            fs::write(&dest, with_additions(name_str, patched)).unwrap();
+            fs::write(&dest, with_windows_arithmetic(name_str, with_additions(name_str, patched))).unwrap();
             replaced.push(name_str.to_string());
         } else if ADDED.iter().any(|(file, _)| *file == name_str) {
             let source = fs::read_to_string(&path).unwrap();
-            fs::write(&dest, with_additions(name_str, source)).unwrap();
+            fs::write(&dest, with_windows_arithmetic(name_str, with_additions(name_str, source))).unwrap();
             replaced.push(name_str.to_string());
         } else {
             let source = fs::read_to_string(&path).unwrap();
@@ -320,8 +451,28 @@ fn main() {
                      threads, which the WebAssembly engine has none of: it needs a place in SWEEPS."
                 );
             }
-            copy_or_link(&path, &dest);
+            let windows = with_windows_arithmetic(name_str, source.clone());
+            if windows == source {
+                copy_or_link(&path, &dest);
+            } else {
+                fs::write(&dest, windows).unwrap();
+                replaced.push(name_str.to_string());
+            }
         }
+    }
+    for (file, expected) in MATHS_CALLS {
+        assert!(
+            expected == 0 || replaced.iter().any(|name| name == file),
+            "engine/wasm/stubs/anki/build.rs: the fork's rslib/src/rwkv/{file} is gone \
+             (engine/CORE_COMMIT): bring MATHS_CALLS up to date."
+        );
+    }
+    for (file, _, _) in KERNELS {
+        assert!(
+            replaced.iter().any(|name| name == file),
+            "engine/wasm/stubs/anki/build.rs: the fork's rslib/src/rwkv/{file} is gone \
+             (engine/CORE_COMMIT): bring KERNELS up to date."
+        );
     }
     for expected in [
         "instant_forecast_queue.rs",

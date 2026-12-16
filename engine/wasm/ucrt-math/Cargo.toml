@@ -1,0 +1,9 @@
+[package]
+name = "ucrt-math"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later AND BSD-3-Clause"
+publish = false
+description = "Windows x64 (UCRT, FMA3) single-precision arithmetic in portable Rust, for the WebAssembly engine"
+
+[dependencies]

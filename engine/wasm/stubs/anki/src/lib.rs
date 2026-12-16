@@ -216,4 +216,78 @@ pub mod scheduler {
     }
 }
 
+
+/// The maths functions the fork's RWKV code calls, as Windows x64 computes
+/// them (Microsoft UCRT on a CPU with FMA3, where the fork's desktop app
+/// runs): build.rs sends every `.exp()`, `.ln()`, `.ln_1p()`, `.tanh()`,
+/// `.sin()` and `.cos()` of that code here. For `f32` they are ucrt-math's
+/// (equal to UCRT on every input); no `f64` function runs while reviews are
+/// replayed or cards predicted, and those keep the C library's.
+pub trait UcrtMath {
+    fn ucrt_exp(self) -> Self;
+    fn ucrt_ln(self) -> Self;
+    fn ucrt_ln_1p(self) -> Self;
+    fn ucrt_tanh(self) -> Self;
+    fn ucrt_sin(self) -> Self;
+    fn ucrt_cos(self) -> Self;
+}
+
+impl UcrtMath for f32 {
+    #[inline(always)]
+    fn ucrt_exp(self) -> f32 {
+        ucrt_math::expf(self)
+    }
+    #[inline(always)]
+    fn ucrt_ln(self) -> f32 {
+        ucrt_math::logf(self)
+    }
+    #[inline(always)]
+    fn ucrt_ln_1p(self) -> f32 {
+        ucrt_math::log1pf(self)
+    }
+    #[inline(always)]
+    fn ucrt_tanh(self) -> f32 {
+        ucrt_math::tanhf(self)
+    }
+    #[inline(always)]
+    fn ucrt_sin(self) -> f32 {
+        ucrt_math::sinf(self)
+    }
+    #[inline(always)]
+    fn ucrt_cos(self) -> f32 {
+        ucrt_math::cosf(self)
+    }
+}
+
+impl UcrtMath for f64 {
+    #[inline(always)]
+    fn ucrt_exp(self) -> f64 {
+        self.exp()
+    }
+    #[inline(always)]
+    fn ucrt_ln(self) -> f64 {
+        self.ln()
+    }
+    #[inline(always)]
+    fn ucrt_ln_1p(self) -> f64 {
+        self.ln_1p()
+    }
+    #[inline(always)]
+    fn ucrt_tanh(self) -> f64 {
+        self.tanh()
+    }
+    #[inline(always)]
+    fn ucrt_sin(self) -> f64 {
+        self.sin()
+    }
+    #[inline(always)]
+    fn ucrt_cos(self) -> f64 {
+        self.cos()
+    }
+}
+
+/// `a * b + c` with one rounding, as x86's `vfmadd*ps` (build.rs, KERNELS),
+/// and the two kernels the fork writes for x86-64 with AVX2/FMA.
+pub(crate) use ucrt_math::{add_scaled_fused8, dot_fused8, fma_f32};
+
 include!(concat!(env!("OUT_DIR"), "/rwkv_entry.rs"));

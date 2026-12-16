@@ -62,8 +62,12 @@ import random
 import struct
 
 from . import history, models, settings
-from .engine import Engine, EngineError
+from .engine import WASM, Engine, EngineError, engine_mode
 from .wasm_engine import PumpLock, join_thread, wait_event
+
+# What the WebAssembly engine's arithmetic is, in the description of a state
+# it saved (`_identity`): Windows x64's (UCRT maths, x86 FMA kernels).
+WASM_ARITHMETIC = "wasm-arithmetic:windows-x64-ucrt-fma3-1"
 
 DEFAULTS = {
     "enabled": True,
@@ -552,8 +556,14 @@ class Session:
 
     def _identity(self) -> list[str]:
         """What a saved state is of: the model, its precision, and the model
-        beside it, if any (a pair's state holds both)."""
-        return [self.model, self.config["precision"]] + ([self.instant_model] if self.instant_model else [])
+        beside it, if any (a pair's state holds both). A state the
+        WebAssembly engine built says so: that engine computes as Windows x64
+        does (engine/wasm/ucrt-math), which earlier ones did not, so a state
+        of an earlier one is built again rather than carried on."""
+        identity = [self.model, self.config["precision"]] + ([self.instant_model] if self.instant_model else [])
+        if engine_mode() == WASM:
+            identity.append(WASM_ARITHMETIC)
+        return identity
 
     @property
     def recall_model(self) -> str:

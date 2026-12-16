@@ -15,6 +15,7 @@ anki_proto = { path = "../anki_proto" }
 blake3 = { version = "1", default-features = false, features = ["pure"] }
 fsrs = { git = "https://github.com/open-spaced-repetition/fsrs-rs.git", rev = "9fb03928d8c8fd84f5b9df2b2f6ddc631e6cae81" }
 half = "2"
+ucrt-math = { path = "../../ucrt-math" }
 prost = { path = "../prost" }
 rayon = { path = "../rayon" }
 rusqlite = { path = "../rusqlite" }
