@@ -641,7 +641,9 @@ def score(col: Any, session: Any, candidates: Callable[[], set[int] | None], nee
     wanted = candidates()
     if wanted is not None and not wanted:
         return empty
-    queues = "(type = 2 and queue in (2, -1)) or (type in (1, 3) and queue in (1, 3))" + (" or (type = 0 and queue = 0)" if need.include_new else "")
+    # (the review queue whatever the card's type, as the fork's queue has it:
+    # relearning cards kept there by "Skip learning/relearning queues")
+    queues = "queue = 2 or (type = 2 and queue = -1) or (type in (1, 3) and queue in (1, 3))" + (" or (type = 0 and queue = 0)" if need.include_new else "")
     needs_data = bool(need.terms & {DUE, CURVE_DUE, PLAIN_DUE})
     cols = "id, nid, type, queue, case when odid != 0 then odid else did end" + (", data" if needs_data else "")
     rows = []

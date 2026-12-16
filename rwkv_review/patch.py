@@ -851,7 +851,7 @@ def _checked_pick(col: Any, session: Any, current: int, deck_ids: list[int]) -> 
             card = col._backend.get_card(choice)
         except Exception:
             card = None  # deleted
-        if card is not None and card.deck_id in deck_ids and ((card.ctype == 2 and card.queue == 2) or (card.queue == 3 and session.head_kind == "interday")):
+        if card is not None and card.deck_id in deck_ids and (card.queue == 2 or (card.queue == 3 and session.head_kind == "interday")):
             return choice
         session.settings_changed(decks=False, queue=False)
     return None

@@ -270,7 +270,7 @@ def main() -> None:
     check(session.model == "sm113" and not session.engine.errors, f"the fork's default model, no engine errors: {session.engine.errors[:2]}")
     check(os.path.exists(session.state_path), "state saved")
     check(info["special"]["suspended"] not in session.cards, "a suspended card is not a candidate")
-    check(len(session.cards) == col.db.scalar("select count() from cards where type = 2 and queue = 2"), "candidates are the review queue")
+    check(len(session.cards) == col.db.scalar("select count() from cards where queue = 2"), "candidates are the review queue, whatever the card's type (as the fork's)")
     check(all(not card.on for card in session.cards.values() if card.deck == gamma), "cards of a deck with RWKV-Instant off are not ranked")
     print(f"start: {session.timings['replay']:.1f} s for {session.count} reviews, {len(session.cards)} cards in the review queue")
 

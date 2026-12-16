@@ -915,9 +915,14 @@ class Session:
 
     # ---- candidates and decks ------------------------------------------------
 
+    # Every card in the review queue, whatever its type, as the fork's queue
+    # builder gathers them (review_cards_in_active_decks.sql: `queue = 2`):
+    # with "Skip learning/relearning queues" a lapsed card stays in the review
+    # queue as a relearning card (type 3), and the fork ranks it by recall
+    # like any other; left out here, it would count as due by its date.
     _CANDIDATES = (
         "select id, did, case when odid != 0 then odid else did end, due, ivl, factor, nid, ord, "
-        "fnvhash(id, mod), extract_fsrs_variable(data, 'd') from cards where type = 2 and queue = 2"
+        "fnvhash(id, mod), extract_fsrs_variable(data, 'd') from cards where queue = 2"
     )
 
     @staticmethod
