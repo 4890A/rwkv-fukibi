@@ -5,3 +5,4 @@ test-output/
 engine/anki
 engine/target/
 engine/wasm/target/
+engine/native/

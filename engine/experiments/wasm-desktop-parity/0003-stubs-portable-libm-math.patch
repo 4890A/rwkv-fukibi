@@ -1,0 +1,52 @@
+diff --git a/engine/wasm/stubs/anki/Cargo.toml b/engine/wasm/stubs/anki/Cargo.toml
+index 3bd67a2..0753b76 100644
+--- a/engine/wasm/stubs/anki/Cargo.toml
++++ b/engine/wasm/stubs/anki/Cargo.toml
+@@ -15,6 +15,7 @@ anki_proto = { path = "../anki_proto" }
+ blake3 = { version = "1", default-features = false, features = ["pure"] }
+ fsrs = { git = "https://github.com/open-spaced-repetition/fsrs-rs.git", rev = "9fb03928d8c8fd84f5b9df2b2f6ddc631e6cae81" }
+ half = "2"
++libm = "0.2"
+ prost = { path = "../prost" }
+ rayon = { path = "../rayon" }
+ rusqlite = { path = "../rusqlite" }
+diff --git a/engine/wasm/stubs/anki/src/lib.rs b/engine/wasm/stubs/anki/src/lib.rs
+index f0acfeb..ad154e3 100644
+--- a/engine/wasm/stubs/anki/src/lib.rs
++++ b/engine/wasm/stubs/anki/src/lib.rs
+@@ -217,3 +217,35 @@ pub mod scheduler {
+ }
+ 
+ include!(concat!(env!("OUT_DIR"), "/rwkv_entry.rs"));
++
++/// (experiment, with 0003-portable-libm-math.patch) the same maths library
++/// on every target: the libm crate, not the platform's C library.
++pub mod pmath {
++    pub trait PortableMath {
++        fn p_exp(self) -> Self;
++        fn p_ln(self) -> Self;
++        fn p_ln_1p(self) -> Self;
++        fn p_tanh(self) -> Self;
++        fn p_powf(self, y: Self) -> Self;
++        fn p_sin(self) -> Self;
++        fn p_cos(self) -> Self;
++    }
++    impl PortableMath for f32 {
++        fn p_exp(self) -> f32 { libm::expf(self) }
++        fn p_ln(self) -> f32 { libm::logf(self) }
++        fn p_ln_1p(self) -> f32 { libm::log1pf(self) }
++        fn p_tanh(self) -> f32 { libm::tanhf(self) }
++        fn p_powf(self, y: f32) -> f32 { libm::powf(self, y) }
++        fn p_sin(self) -> f32 { libm::sinf(self) }
++        fn p_cos(self) -> f32 { libm::cosf(self) }
++    }
++    impl PortableMath for f64 {
++        fn p_exp(self) -> f64 { libm::exp(self) }
++        fn p_ln(self) -> f64 { libm::log(self) }
++        fn p_ln_1p(self) -> f64 { libm::log1p(self) }
++        fn p_tanh(self) -> f64 { libm::tanh(self) }
++        fn p_powf(self, y: f64) -> f64 { libm::pow(self, y) }
++        fn p_sin(self) -> f64 { libm::sin(self) }
++        fn p_cos(self) -> f64 { libm::cos(self) }
++    }
++}

@@ -1,0 +1,113 @@
+diff --git a/rslib/src/rwkv/engine.rs b/rslib/src/rwkv/engine.rs
+index 90ed9a1..0cc6cb4 100644
+--- a/rslib/src/rwkv/engine.rs
++++ b/rslib/src/rwkv/engine.rs
+@@ -8392,12 +8392,34 @@ fn add_scaled_in_place_arch(out: &mut [f32], weights: &[f32], scale: f32) {
+     }
+ }
+ 
+-#[cfg(all(not(target_arch = "aarch64"), not(target_arch = "x86_64")))]
++#[cfg(all(
++    not(target_arch = "aarch64"),
++    not(target_arch = "x86_64"),
++    not(target_arch = "wasm32")
++))]
+ #[inline(always)]
+ fn add_scaled_in_place_arch(out: &mut [f32], weights: &[f32], scale: f32) {
+     add_scaled_in_place_scalar(out, weights, scale)
+ }
+ 
++/// WebAssembly: the bits of `add_scaled_in_place_avx2_fma`, which desktops
++/// with AVX2/FMA compute: a fused multiply-add for every element of a
++/// complete eight-float vector, a separate multiply and add for the rest.
++/// (`mul_add` is the correctly rounded fused operation on every target.)
++#[cfg(target_arch = "wasm32")]
++#[inline(always)]
++fn add_scaled_in_place_arch(out: &mut [f32], weights: &[f32], scale: f32) {
++    let vector_end = out.len() / 8 * 8;
++    let (out_vector, out_tail) = out.split_at_mut(vector_end);
++    let (weight_vector, weight_tail) = weights.split_at(vector_end);
++    for (output, weight) in out_vector.iter_mut().zip(weight_vector) {
++        *output = weight.mul_add(scale, *output);
++    }
++    for (output, weight) in out_tail.iter_mut().zip(weight_tail) {
++        *output += weight * scale;
++    }
++}
++
+ #[cfg(target_arch = "aarch64")]
+ #[inline(always)]
+ unsafe fn add_scaled_in_place_neon(out: &mut [f32], weights: &[f32], scale: f32) {
+@@ -8929,12 +8951,54 @@ fn dot_product_arch(left: &[f32], right: &[f32]) -> f32 {
+     }
+ }
+ 
+-#[cfg(all(not(target_arch = "aarch64"), not(target_arch = "x86_64")))]
++#[cfg(all(
++    not(target_arch = "aarch64"),
++    not(target_arch = "x86_64"),
++    not(target_arch = "wasm32")
++))]
+ #[inline(always)]
+ fn dot_product_arch(left: &[f32], right: &[f32]) -> f32 {
+     dot_product_scalar(left, right)
+ }
+ 
++/// WebAssembly: the bits of `dot_product_avx2_fma`. Four accumulators of
++/// eight lanes over blocks of 32, combined as (0 + 1) + (2 + 3), then one
++/// accumulator over blocks of eight, its lanes summed in order, and the
++/// rest added one product at a time; every lane step a fused multiply-add.
++#[cfg(target_arch = "wasm32")]
++#[inline(always)]
++fn dot_product_arch(left: &[f32], right: &[f32]) -> f32 {
++    debug_assert_eq!(left.len(), right.len());
++    let len = left.len();
++    let mut accs = [[0.0_f32; 8]; 4];
++    let mut offset = 0;
++    while offset + 32 <= len {
++        for (block, acc) in accs.iter_mut().enumerate() {
++            let base = offset + block * 8;
++            for lane in 0..8 {
++                acc[lane] = left[base + lane].mul_add(right[base + lane], acc[lane]);
++            }
++        }
++        offset += 32;
++    }
++    let mut acc = [0.0_f32; 8];
++    for lane in 0..8 {
++        acc[lane] = (accs[0][lane] + accs[1][lane]) + (accs[2][lane] + accs[3][lane]);
++    }
++    while offset + 8 <= len {
++        for lane in 0..8 {
++            acc[lane] = left[offset + lane].mul_add(right[offset + lane], acc[lane]);
++        }
++        offset += 8;
++    }
++    let mut sum = acc.iter().copied().sum::<f32>();
++    while offset < len {
++        sum += left[offset] * right[offset];
++        offset += 1;
++    }
++    sum
++}
++
+ #[cfg(target_arch = "aarch64")]
+ #[inline(always)]
+ unsafe fn combine_dot_accumulators_neon(
+diff --git a/rslib/src/rwkv/fused_packed.rs b/rslib/src/rwkv/fused_packed.rs
+index e57c3c6..d06d074 100644
+--- a/rslib/src/rwkv/fused_packed.rs
++++ b/rslib/src/rwkv/fused_packed.rs
+@@ -106,6 +106,12 @@ impl FusedLinear {
+                         *value = weight.mul_add(activation, *value);
+                         continue;
+                     }
++                    // (WebAssembly: as x86-64 with AVX2/FMA computes it)
++                    #[cfg(target_arch = "wasm32")]
++                    if output < self.output / 8 * 8 {
++                        *value = weight.mul_add(activation, *value);
++                        continue;
++                    }
+                     *value += weight * activation;
+                 }
+             }

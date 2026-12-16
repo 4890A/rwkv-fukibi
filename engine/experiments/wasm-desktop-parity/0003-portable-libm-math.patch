@@ -1,0 +1,669 @@
+diff --git a/rslib/src/rwkv/answer_time.rs b/rslib/src/rwkv/answer_time.rs
+index f24c6aa..37d2839 100644
+--- a/rslib/src/rwkv/answer_time.rs
++++ b/rslib/src/rwkv/answer_time.rs
+@@ -38,7 +38,7 @@ pub(crate) const ANSWER_TIME_FORMAT_VERSIONS: [f32; 2] = [1.0, 2.0];
+ const LN8: f64 = 2.0794415416798357;
+ 
+ fn ln_seconds(duration_millis: i64) -> f64 {
+-    (duration_millis.max(1) as f64 / 1000.0).ln()
++    (duration_millis.max(1) as f64 / 1000.0).p_ln()
+ }
+ 
+ /// Exact median of the recorded ln times, kept as counts of integer
+@@ -238,14 +238,14 @@ impl AnswerTimeHistory {
+                 row[3 + k] = 1.0;
+             }
+         }
+-        row[6] = (card.reviews as f64).ln_1p() / 5.0;
++        row[6] = (card.reviews as f64).p_ln_1p() / 5.0;
+         if (1..=4).contains(&card.last_grade) {
+             row[6 + card.last_grade as usize] = 1.0;
+         }
+         let fallback = self.every.median().unwrap_or(LN8);
+         for grade in 0..4 {
+             row[11 + grade] = self.per_grade[grade].median().unwrap_or(fallback) - LN8;
+-            row[15 + grade] = (self.grade_counts[grade] as f64).ln_1p() / 10.0;
++            row[15 + grade] = (self.grade_counts[grade] as f64).p_ln_1p() / 10.0;
+         }
+         row[19] = fallback - LN8;
+         match self.previous {
+@@ -253,22 +253,22 @@ impl AnswerTimeHistory {
+             None => row[21] = 1.0,
+         }
+         row[22] = self.average - LN8;
+-        row[ANSWER_TIME_ELAPSED_FEATURE] = (elapsed_days.max(0) as f64).ln_1p() / 3.0;
++        row[ANSWER_TIME_ELAPSED_FEATURE] = (elapsed_days.max(0) as f64).p_ln_1p() / 3.0;
+         row[ANSWER_TIME_ELAPSED_FEATURE + 1] = if elapsed_days < 0 { 1.0 } else { 0.0 };
+-        row[25] = (self.reviews as f64).ln_1p() / 10.0;
++        row[25] = (self.reviews as f64).p_ln_1p() / 10.0;
+         row.map(|value| value as f32)
+     }
+ }
+ 
+ /// Sets the query's own elapsed-days features (23 and 24) of a history row.
+ pub(crate) fn set_answer_time_elapsed(features: &mut [f32], elapsed_days: i64) {
+-    features[ANSWER_TIME_ELAPSED_FEATURE] = ((elapsed_days.max(0) as f64).ln_1p() / 3.0) as f32;
++    features[ANSWER_TIME_ELAPSED_FEATURE] = ((elapsed_days.max(0) as f64).p_ln_1p() / 3.0) as f32;
+     features[ANSWER_TIME_ELAPSED_FEATURE + 1] = if elapsed_days < 0 { 1.0 } else { 0.0 };
+ }
+ 
+ /// Upper edges of bins 0..=14 in milliseconds; bin 15 is 60 s or more.
+ pub fn answer_time_bin_edges_millis() -> [f64; ANSWER_TIME_BINS - 1] {
+-    std::array::from_fn(|k| 500.0 * 120.0_f64.powf(k as f64 / 14.0))
++    std::array::from_fn(|k| 500.0 * 120.0_f64.p_powf(k as f64 / 14.0))
+ }
+ 
+ /// The answer-time head's prediction for one query.
+@@ -287,7 +287,7 @@ impl AnswerTimePrediction {
+             let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+             let exp: Vec<f64> = logits
+                 .iter()
+-                .map(|&value| ((value - max) as f64).exp())
++                .map(|&value| ((value - max) as f64).p_exp())
+                 .collect();
+             let sum: f64 = exp.iter().sum();
+             std::array::from_fn(|bin| (exp[bin] / sum) as f32)
+@@ -350,7 +350,7 @@ impl AnswerTimePrediction {
+                     // The first bin ends at 0.5s, and valid thresholds are
+                     // never inside that open-ended bin.
+                     let lower = edges[bin - 1];
+-                    let fraction = (seconds / lower).ln() / (upper / lower).ln();
++                    let fraction = (seconds / lower).p_ln() / (upper / lower).p_ln();
+                     cumulative += probability * fraction.clamp(0.0, 1.0);
+                     break;
+                 }
+@@ -364,7 +364,7 @@ impl AnswerTimePrediction {
+ /// the cumulative probability crosses 0.5; bin 0 starts at 0.25 s and the
+ /// last bin is its lower edge (60 s).
+ fn median_seconds(probabilities: &[f64; ANSWER_TIME_BINS]) -> f32 {
+-    let edges = answer_time_bin_edges_millis().map(|edge| (edge / 1000.0).ln());
++    let edges = answer_time_bin_edges_millis().map(|edge| (edge / 1000.0).p_ln());
+     let total: f64 = probabilities.iter().sum();
+     let mut before = 0.0;
+     let mut bin = ANSWER_TIME_BINS - 1;
+@@ -376,7 +376,7 @@ fn median_seconds(probabilities: &[f64; ANSWER_TIME_BINS]) -> f32 {
+         before += probability;
+     }
+     let low = if bin == 0 {
+-        0.25_f64.ln()
++        0.25_f64.p_ln()
+     } else {
+         edges[bin - 1]
+     };
+@@ -387,7 +387,7 @@ fn median_seconds(probabilities: &[f64; ANSWER_TIME_BINS]) -> f32 {
+     };
+     let probability = probabilities[bin] / total;
+     let fraction = ((0.5 - before / total) / probability.max(1e-12)).clamp(0.0, 1.0);
+-    (low + fraction * (high - low)).exp() as f32
++    (low + fraction * (high - low)).p_exp() as f32
+ }
+ 
+ #[cfg(test)]
+@@ -432,7 +432,7 @@ mod tests {
+         history.push(1, 3, 10000);
+         history.push(2, 3, 2000);
+         let row = history.features(1, 2);
+-        let ln = |ms: f64| (ms / 1000.0).ln() - LN8;
++        let ln = |ms: f64| (ms / 1000.0).p_ln() - LN8;
+         assert!((row[0] as f64 - ln(10000.0)).abs() < 1e-6);
+         assert!((row[1] as f64 - ln(4000.0)).abs() < 1e-6);
+         assert_eq!(row[5], 1.0);
+@@ -442,7 +442,7 @@ mod tests {
+         assert!((row[13] as f64 - ln(4000.0)).abs() < 1e-6);
+         assert!((row[11] as f64 - ln(4000.0)).abs() < 1e-6);
+         assert!((row[20] as f64 - ln(2000.0)).abs() < 1e-6);
+-        assert!((row[25] as f64 - (4.0_f64).ln_1p() / 10.0).abs() < 1e-7);
++        assert!((row[25] as f64 - (4.0_f64).p_ln_1p() / 10.0).abs() < 1e-7);
+         history.push(3, 3, 6000);
+         // Even count: mean of the two middle ln values (4 s and 6 s).
+         let even = history.features(1, 2)[13] as f64;
+@@ -493,11 +493,15 @@ mod tests {
+         logits[2 * ANSWER_TIME_BINS + 6] = 50.0;
+         let prediction = AnswerTimePrediction::from_logits(&logits, [0.0, 0.0, 1.0, 0.0]);
+         let edges = answer_time_bin_edges_millis();
+-        let centre = ((edges[5] / 1000.0).ln() + (edges[6] / 1000.0).ln()) / 2.0;
+-        assert!((prediction.median_seconds(2) as f64 - centre.exp()).abs() < 1e-4);
++        let centre = ((edges[5] / 1000.0).p_ln() + (edges[6] / 1000.0).p_ln()) / 2.0;
++        assert!((prediction.median_seconds(2) as f64 - centre.p_exp()).abs() < 1e-4);
+         assert!((prediction.fast_probability(2) - 1.0).abs() < 1e-6);
+         assert!((prediction.mixed_median_seconds() - prediction.median_seconds(2)).abs() < 1e-6);
+         // Uniform Again: 7 of 16 bins are fast.
+         assert!((prediction.fast_probability(0) - 7.0 / 16.0).abs() < 1e-6);
+     }
+ }
++
++// (experiment) the same maths library on every target: the libm crate
++#[allow(unused_imports)]
++use crate::pmath::PortableMath as _;
+diff --git a/rslib/src/rwkv/answer_time_recal.rs b/rslib/src/rwkv/answer_time_recal.rs
+index 2fa8871..d4afcc3 100644
+--- a/rslib/src/rwkv/answer_time_recal.rs
++++ b/rslib/src/rwkv/answer_time_recal.rs
+@@ -215,19 +215,19 @@ fn valid_columns(cap_millis: i64) -> [bool; COLUMNS] {
+ 
+ fn logit(p: f64) -> f64 {
+     let p = p.clamp(EPS, 1.0 - EPS);
+-    p.ln() - (-p).ln_1p()
++    p.p_ln() - (-p).p_ln_1p()
+ }
+ 
+ fn sigmoid(z: f64) -> f64 {
+-    0.5 * (1.0 + (0.5 * z).tanh())
++    0.5 * (1.0 + (0.5 * z).p_tanh())
+ }
+ 
+ /// numpy's `logaddexp(0, z)`.
+ fn softplus(z: f64) -> f64 {
+     if z > 0.0 {
+-        z + (-z).exp().ln_1p()
++        z + (-z).p_exp().p_ln_1p()
+     } else {
+-        z.exp().ln_1p()
++        z.p_exp().p_ln_1p()
+     }
+ }
+ 
+@@ -802,7 +802,7 @@ mod tests {
+                 let fast = 0.2 + 0.6 * next();
+                 let timed = std::array::from_fn(|set| {
+                     std::array::from_fn(|threshold| {
+-                        let share = 1.0 - (1.0 - fast).powf(1.0 + threshold as f64 * 0.6);
++                        let share = 1.0 - (1.0 - fast).p_powf(1.0 + threshold as f64 * 0.6);
+                         f64::from((grade_values[set] * share) as f32)
+                     })
+                 });
+@@ -986,3 +986,7 @@ mod tests {
+         assert_eq!(events.within_seconds(7.0), None);
+     }
+ }
++
++// (experiment) the same maths library on every target: the libm crate
++#[allow(unused_imports)]
++use crate::pmath::PortableMath as _;
+diff --git a/rslib/src/rwkv/bulk.rs b/rslib/src/rwkv/bulk.rs
+index 79f5bff..7b74006 100644
+--- a/rslib/src/rwkv/bulk.rs
++++ b/rslib/src/rwkv/bulk.rs
+@@ -1742,7 +1742,7 @@ fn time_parts_block(
+     mixer.d_lora.apply_tanh_block_into(mixed, block.w, rows);
+     for value in block.w.iter_mut() {
+         let d = -0.5 - softplus(-*value);
+-        *value = (-d.exp()).exp();
++        *value = (-d.p_exp()).p_exp();
+     }
+ 
+     for index in 0..rows {
+@@ -1951,3 +1951,7 @@ mod tests {
+         }
+     }
+ }
++
++// (experiment) the same maths library on every target: the libm crate
++#[allow(unused_imports)]
++use crate::pmath::PortableMath as _;
+diff --git a/rslib/src/rwkv/engine.rs b/rslib/src/rwkv/engine.rs
+index 1c9c9ae..0dc2540 100644
+--- a/rslib/src/rwkv/engine.rs
++++ b/rslib/src/rwkv/engine.rs
+@@ -3174,7 +3174,7 @@ fn s90_weight(current_s90: Option<f32>) -> f32 {
+     if current_s90 <= 0.0 {
+         return 1.0;
+     }
+-    1.0 - ((-8.0 / 365.0) * current_s90).exp()
++    1.0 - ((-8.0 / 365.0) * current_s90).p_exp()
+ }
+ 
+ fn valid_probability(value: f32) -> bool {
+@@ -3865,10 +3865,10 @@ fn append_day_offset_encoding(features: &mut Vec<f32>, day_offset: i64, first_da
+         let phase = 2.0 * std::f32::consts::PI / period;
+         let day = day_offset.rem_euclid(period as i64) as f32;
+         let first_day = first_day_offset.rem_euclid(period as i64) as f32;
+-        features.push((phase * day).sin());
+-        features.push((phase * day).cos());
+-        features.push((phase * first_day).sin());
+-        features.push((phase * first_day).cos());
++        features.push((phase * day).p_sin());
++        features.push((phase * day).p_cos());
++        features.push((phase * first_day).p_sin());
++        features.push((phase * first_day).p_cos());
+     }
+ }
+ 
+@@ -3939,23 +3939,23 @@ fn scale_elapsed_seconds_cumulative(x: i64) -> f32 {
+ }
+ 
+ fn scale_duration(x: f32) -> f32 {
+-    ((10.0 + x).ln() - DURATION_MEAN) / DURATION_STD
++    ((10.0 + x).p_ln() - DURATION_MEAN) / DURATION_STD
+ }
+ 
+ fn scale_diff_new_cards(x: i64) -> f32 {
+-    ((3.0 + x as f32).ln() - DIFF_NEW_CARDS_MEAN) / DIFF_NEW_CARDS_STD
++    ((3.0 + x as f32).p_ln() - DIFF_NEW_CARDS_MEAN) / DIFF_NEW_CARDS_STD
+ }
+ 
+ fn scale_diff_reviews(x: i64) -> f32 {
+-    ((3.0 + x as f32).ln() - DIFF_REVIEWS_MEAN) / DIFF_REVIEWS_STD
++    ((3.0 + x as f32).p_ln() - DIFF_REVIEWS_MEAN) / DIFF_REVIEWS_STD
+ }
+ 
+ fn scale_cum_new_cards_today(x: i64) -> f32 {
+-    ((3.0 + x as f32).ln() - CUM_NEW_CARDS_TODAY_MEAN) / CUM_NEW_CARDS_TODAY_STD
++    ((3.0 + x as f32).p_ln() - CUM_NEW_CARDS_TODAY_MEAN) / CUM_NEW_CARDS_TODAY_STD
+ }
+ 
+ fn scale_cum_reviews_today(x: i64) -> f32 {
+-    ((3.0 + x as f32).ln() - CUM_REVIEWS_TODAY_MEAN) / CUM_REVIEWS_TODAY_STD
++    ((3.0 + x as f32).p_ln() - CUM_REVIEWS_TODAY_MEAN) / CUM_REVIEWS_TODAY_STD
+ }
+ 
+ fn scale_state(x: i64) -> f32 {
+@@ -3963,23 +3963,23 @@ fn scale_state(x: i64) -> f32 {
+ }
+ 
+ fn scale_day_offset_diff(x: i64) -> f32 {
+-    (std::f32::consts::E + x.max(-1) as f32).ln().ln()
++    (std::f32::consts::E + x.max(-1) as f32).p_ln().p_ln()
+ }
+ 
+ fn log_elapsed(x: i64) -> f32 {
+     if x <= -1 {
+         0.0
+     } else {
+-        (1.0 + 1e-5 + x as f32).ln()
++        (1.0 + 1e-5 + x as f32).p_ln()
+     }
+ }
+ 
+ fn cyclic_sin(value: i64, period: i64) -> f32 {
+-    ((value.rem_euclid(period) as f32) * 2.0 * std::f32::consts::PI / period as f32).sin()
++    ((value.rem_euclid(period) as f32) * 2.0 * std::f32::consts::PI / period as f32).p_sin()
+ }
+ 
+ fn cyclic_cos(value: i64, period: i64) -> f32 {
+-    ((value.rem_euclid(period) as f32) * 2.0 * std::f32::consts::PI / period as f32).cos()
++    ((value.rem_euclid(period) as f32) * 2.0 * std::f32::consts::PI / period as f32).p_cos()
+ }
+ 
+ struct WeightMap {
+@@ -5122,11 +5122,11 @@ impl ReviewCurve {
+             (
+                 scales
+                     .iter()
+-                    .map(|scale| 1e-7 + scale.clamp(-25.0, 25.0).exp())
++                    .map(|scale| 1e-7 + scale.clamp(-25.0, 25.0).p_exp())
+                     .collect(),
+                 decays
+                     .iter()
+-                    .map(|decay| decay.clamp(-25.0, 25.0).exp())
++                    .map(|decay| decay.clamp(-25.0, 25.0).p_exp())
+                     .collect(),
+             )
+         });
+@@ -5135,7 +5135,7 @@ impl ReviewCurve {
+                 (0..weights.len())
+                     .map(|index| {
+                         let s_space_raw = linspace_exp(index, 128, 18.5);
+-                        0.1 + (s_space_raw - 1.0) * (22.0_f32 - 18.5).exp()
++                        0.1 + (s_space_raw - 1.0) * (22.0_f32 - 18.5).p_exp()
+                     })
+                     .collect(),
+             )
+@@ -7007,10 +7007,10 @@ fn predict_curve(curve: &ReviewCurve, elapsed_seconds: f32) -> f32 {
+             .iter()
+             .zip(scales)
+             .zip(decays)
+-            .map(|((&w, &scale), &decay)| w * (-decay * (elapsed_seconds / scale).ln_1p()).exp())
++            .map(|((&w, &scale), &decay)| w * (-decay * (elapsed_seconds / scale).p_ln_1p()).p_exp())
+             .sum();
+         let raw = 1e-5 + (1.0 - 2e-5) * raw;
+-        return sigmoid((raw / (1.0 - raw)).ln() + 1e-5);
++        return sigmoid((raw / (1.0 - raw)).p_ln() + 1e-5);
+     }
+     let scales = curve
+         .basis_scales
+@@ -7018,7 +7018,7 @@ fn predict_curve(curve: &ReviewCurve, elapsed_seconds: f32) -> f32 {
+         .expect("basis scales are derived in ReviewCurve::new");
+     let mut raw_probability = 0.0;
+     for (weight, s_space) in curve.weights.iter().zip(scales) {
+-        raw_probability += weight * 0.9_f32.powf(elapsed_seconds / *s_space);
++        raw_probability += weight * 0.9_f32.p_powf(elapsed_seconds / *s_space);
+     }
+     1e-5 + (1.0 - 2e-5) * raw_probability
+ }
+@@ -7029,7 +7029,7 @@ fn linspace_exp(index: usize, count: usize, point_spread: f32) -> f32 {
+     } else {
+         point_spread * index as f32 / (count - 1) as f32
+     };
+-    value.exp()
++    value.p_exp()
+ }
+ 
+ struct RwkvModule {
+@@ -7493,7 +7493,7 @@ impl TimeMixer {
+         let mut w = self.d_lora.apply_tanh(&mixed);
+         for value in &mut w {
+             let d = -0.5 - softplus(-*value);
+-            *value = (-d.exp()).exp();
++            *value = (-d.p_exp()).p_exp();
+         }
+ 
+         normalize_heads_in_place(&mut k);
+@@ -7629,7 +7629,7 @@ impl TimeMixer {
+         self.d_lora.apply_tanh_into(&mixed[3], lora_hidden, w);
+         for value in w.iter_mut() {
+             let decay = -0.5 - softplus(-*value);
+-            *value = (-decay.exp()).exp();
++            *value = (-decay.p_exp()).p_exp();
+         }
+ 
+         normalize_heads_in_place(k);
+@@ -8065,7 +8065,7 @@ impl LoraSimple {
+     fn apply_tanh(&self, input: &[f32]) -> Vec<f32> {
+         let mut hidden = self.a.apply(input);
+         for value in &mut hidden {
+-            *value = value.tanh();
++            *value = value.p_tanh();
+         }
+         self.b.apply(&hidden)
+     }
+@@ -8091,7 +8091,7 @@ impl LoraSimple {
+         let hidden = &mut hidden[..rows * rank];
+         self.a.apply_block_into(inputs, hidden, rows);
+         for value in hidden.iter_mut() {
+-            *value = value.tanh();
++            *value = value.p_tanh();
+         }
+         self.b.apply_block_into(hidden, outs, rows);
+     }
+@@ -8101,7 +8101,7 @@ impl LoraSimple {
+         let hidden = &mut hidden[..self.a.output];
+         self.a.apply_into(input, hidden);
+         for value in hidden.iter_mut() {
+-            *value = value.tanh();
++            *value = value.p_tanh();
+         }
+         self.b.apply_into(hidden, out);
+     }
+@@ -9757,7 +9757,7 @@ fn softmax(input: &[f32]) -> Vec<f32> {
+         .fold(f32::NEG_INFINITY, |a, b| a.max(b));
+     let mut out = input
+         .iter()
+-        .map(|value| (*value - max).exp())
++        .map(|value| (*value - max).p_exp())
+         .collect::<Vec<_>>();
+     let sum = out.iter().sum::<f32>();
+     for value in &mut out {
+@@ -9773,7 +9773,7 @@ fn softmax_into(input: &[f32], out: &mut [f32]) {
+         .copied()
+         .fold(f32::NEG_INFINITY, |a, b| a.max(b));
+     for (output, value) in out.iter_mut().zip(input) {
+-        *output = (*value - max).exp();
++        *output = (*value - max).p_exp();
+     }
+     let sum = out.iter().sum::<f32>();
+     for value in out {
+@@ -9789,9 +9789,9 @@ fn sigmoid_in_place(values: &mut [f32]) {
+ 
+ fn sigmoid(value: f32) -> f32 {
+     if value >= 0.0 {
+-        1.0 / (1.0 + (-value).exp())
++        1.0 / (1.0 + (-value).p_exp())
+     } else {
+-        let exp = value.exp();
++        let exp = value.p_exp();
+         exp / (1.0 + exp)
+     }
+ }
+@@ -9805,7 +9805,7 @@ const QUERY_DECAY_SCALE: f32 = 0.606_530_67;
+ fn query_decay(value: f32) -> f32 {
+     // exp(-exp(-0.5 - softplus(-x))) = exp(-exp(-0.5) * sigmoid(x)).
+     // Query-only: recurrent state updates keep their original arithmetic.
+-    (-QUERY_DECAY_SCALE * sigmoid(value)).exp()
++    (-QUERY_DECAY_SCALE * sigmoid(value)).p_exp()
+ }
+ 
+ // Batched query-only activations. On macOS they use Accelerate's vectorized
+@@ -9833,7 +9833,7 @@ fn query_tanh_batch_in_place(values: &mut [f32]) {
+     #[cfg(target_os = "macos")]
+     matmul::tanh_in_place(values);
+     #[cfg(not(target_os = "macos"))]
+-    values.iter_mut().for_each(|value| *value = value.tanh());
++    values.iter_mut().for_each(|value| *value = value.p_tanh());
+ }
+ 
+ #[cfg(any(target_os = "macos", test))]
+@@ -9850,9 +9850,9 @@ fn softplus(value: f32) -> f32 {
+     if value > 20.0 {
+         value
+     } else if value < -20.0 {
+-        value.exp()
++        value.p_exp()
+     } else {
+-        value.exp().ln_1p()
++        value.p_exp().p_ln_1p()
+     }
+ }
+ 
+@@ -10082,7 +10082,7 @@ mod tests {
+         (0..len)
+             .map(|index| {
+                 let value = index as f32 + 1.0;
+-                (value * seed).sin() * 0.25 + (value * seed * 0.37).cos() * 0.1
++                (value * seed).p_sin() * 0.25 + (value * seed * 0.37).p_cos() * 0.1
+             })
+             .collect()
+     }
+@@ -13402,13 +13402,13 @@ order by e.id, e.cid
+                 dim,
+                 groups,
+                 eps: 1e-5,
+-                weight: (0..dim).map(|i| (i as f32 * 0.17).sin()).collect(),
+-                bias: (0..dim).map(|i| (i as f32 * 0.03).cos()).collect(),
++                weight: (0..dim).map(|i| (i as f32 * 0.17).p_sin()).collect(),
++                bias: (0..dim).map(|i| (i as f32 * 0.03).p_cos()).collect(),
+             };
+             for rows in [0, 1, 3, 4, 5, 127, 128, 129] {
+                 for magnitude in [0.0, 1e-8, 1.0, 1e4] {
+                     let input = (0..rows * dim)
+-                        .map(|i| (i as f32 * 0.37).sin() * magnitude)
++                        .map(|i| (i as f32 * 0.37).p_sin() * magnitude)
+                         .collect::<Vec<_>>();
+                     let expected = input
+                         .chunks(dim)
+@@ -13440,7 +13440,7 @@ order by e.id, e.cid
+         ]);
+         for value in values {
+             let decay = -0.5 - softplus(-value);
+-            let expected = (-decay.exp()).exp();
++            let expected = (-decay.p_exp()).p_exp();
+             let actual = query_decay(value);
+             assert!(actual.is_finite() && (0.0..=1.0).contains(&actual));
+             max_delta = max_delta.max((actual - expected).abs());
+@@ -13868,12 +13868,12 @@ order by e.id, e.cid
+ 
+         assert_eq!(log_elapsed(-2), 0.0);
+         assert_eq!(log_elapsed(-1), 0.0);
+-        assert_eq!(log_elapsed(0), (1.0f32 + 1e-5).ln());
++        assert_eq!(log_elapsed(0), (1.0f32 + 1e-5).p_ln());
+         assert_eq!(scale_day_offset_diff(-5), scale_day_offset_diff(-1));
+         assert!(scale_day_offset_diff(-5).is_finite());
+         assert_eq!(
+             scale_day_offset_diff(3),
+-            (std::f32::consts::E + 3.0f32).ln().ln()
++            (std::f32::consts::E + 3.0f32).p_ln().p_ln()
+         );
+     }
+ 
+@@ -14603,8 +14603,8 @@ order by e.id, e.cid
+         fn record(&mut self, prediction: f32, outcome: bool) {
+             let prediction = valid_probability(prediction as f64);
+             let outcome_value = if outcome { 1.0 } else { 0.0 };
+-            self.log_loss_sum += -(outcome_value * prediction.ln()
+-                + (1.0 - outcome_value) * (1.0 - prediction).ln());
++            self.log_loss_sum += -(outcome_value * prediction.p_ln()
++                + (1.0 - outcome_value) * (1.0 - prediction).p_ln());
+             let bin =
+                 ((prediction * self.bins.len() as f64).floor() as usize).min(self.bins.len() - 1);
+             let metric_bin = &mut self.bins[bin];
+@@ -14644,3 +14644,7 @@ order by e.id, e.cid
+         }
+     }
+ }
++
++// (experiment) the same maths library on every target: the libm crate
++#[allow(unused_imports)]
++use crate::pmath::PortableMath as _;
+diff --git a/rslib/src/rwkv/fused_packed.rs b/rslib/src/rwkv/fused_packed.rs
+index d06d074..2c10c50 100644
+--- a/rslib/src/rwkv/fused_packed.rs
++++ b/rslib/src/rwkv/fused_packed.rs
+@@ -209,7 +209,7 @@ mod tests {
+                         Tensor {
+                             shape: vec![output, input],
+                             values: (0..input * output)
+-                                .map(|i| (i as f32 * 0.3).sin())
++                                .map(|i| (i as f32 * 0.3).p_sin())
+                                 .collect(),
+                         },
+                     ),
+@@ -240,7 +240,7 @@ mod tests {
+                         if i % 11 == 0 {
+                             0.0
+                         } else {
+-                            (i as f32 * 0.1).cos()
++                            (i as f32 * 0.1).p_cos()
+                         }
+                     })
+                     .collect::<Vec<_>>();
+@@ -298,3 +298,7 @@ mod tests {
+         }
+     }
+ }
++
++// (experiment) the same maths library on every target: the libm crate
++#[allow(unused_imports)]
++use crate::pmath::PortableMath as _;
+diff --git a/rslib/src/rwkv/instant_forecast_sampling.rs b/rslib/src/rwkv/instant_forecast_sampling.rs
+index 2a2b25a..a4d4baf 100644
+--- a/rslib/src/rwkv/instant_forecast_sampling.rs
++++ b/rslib/src/rwkv/instant_forecast_sampling.rs
+@@ -48,7 +48,7 @@ pub(super) fn day_deviations(
+             let u1 =
+                 simulation_unit_hash(i64::from(seed), day as i64, 0x1A63).max(f64::MIN_POSITIVE);
+             let u2 = simulation_unit_hash(i64::from(seed), day as i64, 0x6DB5);
+-            (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
++            (-2.0 * u1.p_ln()).sqrt() * (std::f64::consts::TAU * u2).p_cos()
+         })
+         .collect::<Vec<_>>();
+     let mean = z.iter().sum::<f64>() / days.max(1) as f64;
+@@ -114,7 +114,7 @@ impl AnswerStratum {
+         let remaining_variance = remaining * variance_per_answer;
+         let target = self.deviation * (self.observed_variance + remaining_variance).sqrt();
+         let tilt = ((target - self.residual) / remaining_variance.max(1.0)).clamp(-6.0, 6.0);
+-        (1.0 / (1.0 + (-((p / (1.0 - p)).ln() + tilt)).exp())) as f32
++        (1.0 / (1.0 + (-((p / (1.0 - p)).p_ln() + tilt)).p_exp())) as f32
+     }
+ 
+     pub(super) fn observe(&mut self, recall: f32, success: bool) {
+@@ -292,3 +292,7 @@ mod tests {
+         assert_eq!(sampler.probability(1.0, 2), 1.0);
+     }
+ }
++
++// (experiment) the same maths library on every target: the libm crate
++#[allow(unused_imports)]
++use crate::pmath::PortableMath as _;
+diff --git a/rslib/src/rwkv/packed_weights.rs b/rslib/src/rwkv/packed_weights.rs
+index c1011ae..2deb3c5 100644
+--- a/rslib/src/rwkv/packed_weights.rs
++++ b/rslib/src/rwkv/packed_weights.rs
+@@ -69,7 +69,7 @@ mod tests {
+             assert!(resident.weight_by_input.is_empty());
+             assert_eq!(resident.weight_values().as_ref(), reference.weight_by_input);
+             let inputs = (0..32 * input)
+-                .map(|i| (i as f32 * 0.1).sin())
++                .map(|i| (i as f32 * 0.1).p_sin())
+                 .collect::<Vec<_>>();
+             assert_eq!(
+                 reference.apply(&inputs[..input]),
+@@ -120,3 +120,7 @@ mod tests {
+         );
+     }
+ }
++
++// (experiment) the same maths library on every target: the libm crate
++#[allow(unused_imports)]
++use crate::pmath::PortableMath as _;
+diff --git a/rslib/src/rwkv/runtime.rs b/rslib/src/rwkv/runtime.rs
+index d057c40..ca47df7 100644
+--- a/rslib/src/rwkv/runtime.rs
++++ b/rslib/src/rwkv/runtime.rs
+@@ -294,14 +294,14 @@ pub(crate) fn instant_ensemble_weight(release: ModelKind, instant: ModelKind) ->
+ 
+ fn ensemble_logit(p: f32) -> f64 {
+     let p = f64::from(p).clamp(ENSEMBLE_CLIP, 1.0 - ENSEMBLE_CLIP);
+-    p.ln() - (-p).ln_1p()
++    p.p_ln() - (-p).p_ln_1p()
+ }
+ 
+ /// `sigmoid(w * logit(p_instant) + (1 - w) * logit(p_release))` in float64
+ /// with clipped probabilities, exactly as the ensemble test (SM160).
+ pub(crate) fn ensemble_instant(weight: f64, p_instant: f32, p_release: f32) -> f32 {
+     let z = weight * ensemble_logit(p_instant) + (1.0 - weight) * ensemble_logit(p_release);
+-    (1.0 / (1.0 + (-z).exp())) as f32
++    (1.0 / (1.0 + (-z).p_exp())) as f32
+ }
+ 
+ /// Button probabilities that agree with an ensembled recall: Again is
+@@ -3593,10 +3593,10 @@ mod tests {
+         let expected = {
+             let logit = |p: f32| {
+                 let p = f64::from(p);
+-                (p / (1.0 - p)).ln()
++                (p / (1.0 - p)).p_ln()
+             };
+             let z = 0.72 * logit(io) + 0.28 * logit(th);
+-            1.0 / (1.0 + (-z).exp())
++            1.0 / (1.0 + (-z).p_exp())
+         };
+         let value = ensemble_instant(NEXT_TINY_INSTANT_ENSEMBLE_WEIGHT, io, th);
+         assert!(
+@@ -3905,3 +3905,7 @@ mod tests {
+         }
+     }
+ }
++
++// (experiment) the same maths library on every target: the libm crate
++#[allow(unused_imports)]
++use crate::pmath::PortableMath as _;
+diff --git a/rslib/src/rwkv/session_inputs.rs b/rslib/src/rwkv/session_inputs.rs
+index 67c2f7c..35629b8 100644
+--- a/rslib/src/rwkv/session_inputs.rs
++++ b/rslib/src/rwkv/session_inputs.rs
+@@ -83,11 +83,11 @@ impl SessionRaw {
+     /// The six model inputs: log transform, then z-score, in f64, then f32.
+     pub(crate) fn features(&self) -> [f32; SESSION_FEATURES] {
+         let transformed = [
+-            self.gap_seconds.ln_1p(),
+-            (self.n10 as f64).ln_1p(),
+-            (self.n60 as f64).ln_1p(),
+-            self.minutes.ln_1p(),
+-            (self.position as f64).ln_1p(),
++            self.gap_seconds.p_ln_1p(),
++            (self.n10 as f64).p_ln_1p(),
++            (self.n60 as f64).p_ln_1p(),
++            self.minutes.p_ln_1p(),
++            (self.position as f64).p_ln_1p(),
+             self.again_share,
+         ];
+         let mut out = [0.0; SESSION_FEATURES];
+@@ -409,3 +409,7 @@ mod tests {
+         assert_eq!(first, expected);
+     }
+ }
++
++// (experiment) the same maths library on every target: the libm crate
++#[allow(unused_imports)]
++use crate::pmath::PortableMath as _;
