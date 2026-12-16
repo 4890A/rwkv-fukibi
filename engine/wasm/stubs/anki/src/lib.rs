@@ -217,12 +217,73 @@ pub mod scheduler {
 }
 
 
+/// Whether the query being answered may use this target's own, faster
+/// arithmetic (the `fast` option of a query: engine/src/run.rs) instead of
+/// what Windows x64 computes. Never while reviews are added: the state is
+/// always computed as Windows computes it.
+/// (A plain static, not an atomic: the engine has one thread, and the
+/// compiler may then take the test out of the loops it is in.)
+static mut FAST: bool = false;
+
+#[inline(always)]
+fn fast() -> bool {
+    // SAFETY: WebAssembly without threads: one thread reads and writes it.
+    unsafe { FAST }
+}
+
+/// The fast arithmetic for as long as this is held (then what was before).
+pub struct FastArithmetic(bool);
+
+impl FastArithmetic {
+    pub fn enter(on: bool) -> Self {
+        // SAFETY: as in `fast`.
+        unsafe {
+            let before = FAST;
+            FAST = on;
+            Self(before)
+        }
+    }
+}
+
+impl Drop for FastArithmetic {
+    fn drop(&mut self) {
+        // SAFETY: as in `fast`.
+        unsafe { FAST = self.0 };
+    }
+}
+
+/// The exact functions behind a call each, so that the fast path inlines as
+/// small as the C library's call it replaces.
+mod exact {
+    #[inline(never)]
+    pub fn expf(x: f32) -> f32 { ucrt_math::expf(x) }
+    #[inline(never)]
+    pub fn logf(x: f32) -> f32 { ucrt_math::logf(x) }
+    #[inline(never)]
+    pub fn log1pf(x: f32) -> f32 { ucrt_math::log1pf(x) }
+    #[inline(never)]
+    pub fn tanhf(x: f32) -> f32 { ucrt_math::tanhf(x) }
+    #[inline(never)]
+    pub fn sinf(x: f32) -> f32 { ucrt_math::sinf(x) }
+    #[inline(never)]
+    pub fn cosf(x: f32) -> f32 { ucrt_math::cosf(x) }
+    #[inline(never)]
+    pub fn add_scaled(out: &mut [f32], weights: &[f32], scale: f32) { ucrt_math::add_scaled_fused8(out, weights, scale) }
+    #[inline(never)]
+    pub fn dot(left: &[f32], right: &[f32]) -> f32 { ucrt_math::dot_fused8(left, right) }
+    #[inline(never)]
+    pub fn linear_row(input: &[f32], weights: &[f32], out: &mut [f32], inputs: usize, outputs: usize) {
+        ucrt_math::linear_row_fused8(input, weights, out, inputs, outputs)
+    }
+}
+
 /// The maths functions the fork's RWKV code calls, as Windows x64 computes
 /// them (Microsoft UCRT on a CPU with FMA3, where the fork's desktop app
 /// runs): build.rs sends every `.exp()`, `.ln()`, `.ln_1p()`, `.tanh()`,
 /// `.sin()` and `.cos()` of that code here. For `f32` they are ucrt-math's
-/// (equal to UCRT on every input); no `f64` function runs while reviews are
-/// replayed or cards predicted, and those keep the C library's.
+/// (equal to UCRT on every input), or the C library's in a fast query; no
+/// `f64` function runs while reviews are replayed or cards predicted, and
+/// those keep the C library's.
 pub trait UcrtMath {
     fn ucrt_exp(self) -> Self;
     fn ucrt_ln(self) -> Self;
@@ -235,27 +296,27 @@ pub trait UcrtMath {
 impl UcrtMath for f32 {
     #[inline(always)]
     fn ucrt_exp(self) -> f32 {
-        ucrt_math::expf(self)
+        if fast() { self.exp() } else { exact::expf(self) }
     }
     #[inline(always)]
     fn ucrt_ln(self) -> f32 {
-        ucrt_math::logf(self)
+        if fast() { self.ln() } else { exact::logf(self) }
     }
     #[inline(always)]
     fn ucrt_ln_1p(self) -> f32 {
-        ucrt_math::log1pf(self)
+        if fast() { self.ln_1p() } else { exact::log1pf(self) }
     }
     #[inline(always)]
     fn ucrt_tanh(self) -> f32 {
-        ucrt_math::tanhf(self)
+        if fast() { self.tanh() } else { exact::tanhf(self) }
     }
     #[inline(always)]
     fn ucrt_sin(self) -> f32 {
-        ucrt_math::sinf(self)
+        if fast() { self.sin() } else { exact::sinf(self) }
     }
     #[inline(always)]
     fn ucrt_cos(self) -> f32 {
-        ucrt_math::cosf(self)
+        if fast() { self.cos() } else { exact::cosf(self) }
     }
 }
 
@@ -286,8 +347,42 @@ impl UcrtMath for f64 {
     }
 }
 
-/// `a * b + c` with one rounding, as x86's `vfmadd*ps` (build.rs, KERNELS),
-/// and the two kernels the fork writes for x86-64 with AVX2/FMA.
-pub(crate) use ucrt_math::{add_scaled_fused8, dot_fused8, fma_f32, linear_row_fused8};
+/// `a * b + c` with one rounding, as x86's `vfmadd*ps` (build.rs, KERNELS);
+/// in a fast query a multiply and an add.
+#[inline(always)]
+pub(crate) fn fma_f32(a: f32, b: f32, c: f32) -> f32 {
+    if fast() { a * b + c } else { ucrt_math::fma_f32(a, b, c) }
+}
+
+/// The fork's x86-64 AVX2/FMA kernels (build.rs, KERNELS), or in a fast
+/// query this target's plain loops (the fork's own fallbacks).
+#[inline(always)]
+pub(crate) fn add_scaled_fused8(out: &mut [f32], weights: &[f32], scale: f32) {
+    if fast() {
+        for (output, weight) in out.iter_mut().zip(weights) {
+            *output += weight * scale;
+        }
+    } else {
+        exact::add_scaled(out, weights, scale)
+    }
+}
+
+#[inline(always)]
+pub(crate) fn dot_fused8(left: &[f32], right: &[f32]) -> f32 {
+    if fast() {
+        left.iter().zip(right).map(|(left, right)| left * right).sum()
+    } else {
+        exact::dot(left, right)
+    }
+}
+
+#[inline(always)]
+pub(crate) fn linear_row_fused8(input: &[f32], weights: &[f32], out: &mut [f32], inputs: usize, outputs: usize) {
+    if fast() {
+        ucrt_math::linear_row_plain(input, weights, out, inputs, outputs)
+    } else {
+        exact::linear_row(input, weights, out, inputs, outputs)
+    }
+}
 
 include!(concat!(env!("OUT_DIR"), "/rwkv_entry.rs"));

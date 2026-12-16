@@ -266,6 +266,12 @@ pub(crate) struct QueryLine {
     pub offsets: Option<Vec<i64>>,
     /// `predict`: the values asked for, if not all.
     pub fields: Option<Vec<String>>,
+    /// `query`: with the arithmetic that is fastest here rather than the one
+    /// that reproduces the fork's on Windows (the WebAssembly engine; the
+    /// program has one arithmetic and ignores it). The state is not touched:
+    /// a query read from an exact state differs from the exact query by a
+    /// unit in the last place, for the caller to check where it matters.
+    pub fast: Option<bool>,
 }
 
 /// How predictions are taken while reviews are added (`answer`).
@@ -834,6 +840,8 @@ impl Sim {
 
     fn query(&mut self, line: QueryLine, out: &mut dyn Write) -> Result<()> {
         self.flush()?;
+        #[cfg(target_arch = "wasm32")]
+        let _arithmetic = anki::FastArithmetic::enter(line.fast == Some(true));
         let defaults = self.defaults(&line)?;
         let t = line.t;
         #[derive(Serialize)]

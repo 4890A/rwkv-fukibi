@@ -154,6 +154,75 @@ pub fn linear_row_fused8(input: &[f32], weights: &[f32], out: &mut [f32], inputs
     }
 }
 
+/// `Linear::apply_into` with a separate multiply and add (the fork's own
+/// fallback, `add_scaled_in_place_scalar` column by column), for the fast
+/// queries: each output gets `out[o] += weights[c * outputs + o] * input[c]`
+/// for the columns with a non-zero input in ascending order: the same
+/// operations as that loop, with the outputs held in registers through all
+/// columns instead of loaded and stored for each.
+pub fn linear_row_plain(input: &[f32], weights: &[f32], out: &mut [f32], inputs: usize, outputs: usize) {
+    assert!(input.len() >= inputs && out.len() >= outputs && weights.len() >= inputs * outputs);
+    let mut block = 0;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        while block + 16 <= outputs {
+            // SAFETY: block + 16 <= outputs; every column's weights within the length checked.
+            unsafe {
+                let o = out.as_mut_ptr().add(block);
+                let mut a0 = v128_load(o as *const v128);
+                let mut a1 = v128_load(o.add(4) as *const v128);
+                let mut a2 = v128_load(o.add(8) as *const v128);
+                let mut a3 = v128_load(o.add(12) as *const v128);
+                for c in 0..inputs {
+                    let scale = *input.get_unchecked(c);
+                    if scale == 0.0 {
+                        continue;
+                    }
+                    let s = f32x4_splat(scale);
+                    let w = weights.as_ptr().add(c * outputs + block);
+                    a0 = f32x4_add(a0, f32x4_mul(v128_load(w as *const v128), s));
+                    a1 = f32x4_add(a1, f32x4_mul(v128_load(w.add(4) as *const v128), s));
+                    a2 = f32x4_add(a2, f32x4_mul(v128_load(w.add(8) as *const v128), s));
+                    a3 = f32x4_add(a3, f32x4_mul(v128_load(w.add(12) as *const v128), s));
+                }
+                v128_store(o as *mut v128, a0);
+                v128_store(o.add(4) as *mut v128, a1);
+                v128_store(o.add(8) as *mut v128, a2);
+                v128_store(o.add(12) as *mut v128, a3);
+            }
+            block += 16;
+        }
+        while block + 4 <= outputs {
+            // SAFETY: as above, block + 4 <= outputs.
+            unsafe {
+                let o = out.as_mut_ptr().add(block);
+                let mut a0 = v128_load(o as *const v128);
+                for c in 0..inputs {
+                    let scale = *input.get_unchecked(c);
+                    if scale == 0.0 {
+                        continue;
+                    }
+                    let w = weights.as_ptr().add(c * outputs + block);
+                    a0 = f32x4_add(a0, f32x4_mul(v128_load(w as *const v128), f32x4_splat(scale)));
+                }
+                v128_store(o as *mut v128, a0);
+            }
+            block += 4;
+        }
+    }
+    for o in block..outputs {
+        let mut acc = out[o];
+        for c in 0..inputs {
+            let scale = input[c];
+            if scale != 0.0 {
+                acc += weights[c * outputs + o] * scale;
+            }
+        }
+        out[o] = acc;
+    }
+}
+
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub mod simd {
     use core::arch::wasm32::*;

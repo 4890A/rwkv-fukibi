@@ -55,3 +55,31 @@ the operations. Keeping a block of outputs in registers across columns was
 slower still in V8. WebAssembly's relaxed SIMD (`f32x4.relaxed_madd`, a
 hardware FMA on ARM) would remove that cost, but iOS's web engine does not
 ship it.
+
+## Fast queries confirmed exactly (what is shipped)
+
+The drift between WebAssembly and Windows builds up in the RWKV **state**,
+review after review. A query carries nothing forward: from an exact state, a
+query in plain arithmetic differs from the exact query by at most one unit in
+the last place (measured on the collection above: 1.2e-7; 74% of cards bit
+for bit). So:
+
+- the state is always computed exactly (replay, every answer);
+- a query may ask for the fast arithmetic (`"fast": true`: the C library's
+  maths and plain multiply-adds, with the projection's outputs held in
+  registers, `linear_row_plain`), switched per query in the stub crate;
+- the add-on's full refresh (`rwkv_review/screening.py`, `session.py`
+  `_confirm_exactly`) predicts every card fast, then exactly, at the same
+  moment, every card within 1e-4 of its target or below it and the next
+  lowest ones a daily minimum still takes, plus a sample of 16 others as a
+  running check; if the sample is ever off by more than 1e-5 the pass and
+  all later ones are exact.
+
+On the same collection the result equals an all-exact query in due cards,
+their order and their values. A full refresh (query of all 8,790 cards),
+against the engine as shipped before any of this:
+
+| | Shipped | Exact query | Fast + exact confirmation |
+| --- | --- | --- | --- |
+| Node (V8) | 657 ms | 2,218 ms | ~663 ms (638 + ~25) |
+| Bun (JavaScriptCore) | 857 ms | 3,289 ms | ~754 ms (719 + ~35) |

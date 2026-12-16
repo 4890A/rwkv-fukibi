@@ -884,11 +884,17 @@ class Engine:
             self._send(chunk, mark=True)
         return count
 
-    def query(self, cards: list[int], now_ms: int, timeout: float = 60.0) -> dict[int, float]:
-        """The recall predicted now for cards that have a review."""
+    def query(self, cards: list[int], now_ms: int, timeout: float = 60.0, fast: bool = False) -> dict[int, float]:
+        """The recall predicted now for cards that have a review. `fast`:
+        in the engine's fast arithmetic rather than the fork's (the
+        WebAssembly engine; see screening.py), within a unit in the last
+        place of the exact prediction."""
         if not cards:
             return {}
-        reply = self._ask({"op": "query", "cards": cards, "t": now_ms}, timeout)
+        request: dict[str, Any] = {"op": "query", "cards": cards, "t": now_ms}
+        if fast:
+            request["fast"] = True
+        reply = self._ask(request, timeout)
         return {cid: p for cid, p in zip(reply["cards"], reply["p_recall"]) if p is not None}
 
     def stats(self, timeout: float = 600.0) -> dict[str, Any]:

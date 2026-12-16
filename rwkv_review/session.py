@@ -61,7 +61,7 @@ from typing import Any, Callable, NamedTuple
 import random
 import struct
 
-from . import history, models, settings
+from . import history, models, screening, settings
 from .engine import WASM, Engine, EngineError, engine_mode
 from .wasm_engine import PumpLock, join_thread, wait_event
 
@@ -97,6 +97,12 @@ DEFAULTS = {
     "always_refresh_before_next_card": False,
     # how a card Anki would not show first is answered: "auto", "switch", "filtered" (patch.py)
     "answer_method": "auto",
+    # The WebAssembly engine's full refresh: every card predicted in its fast
+    # arithmetic, then exactly those that can decide something (screening.py).
+    "fast_queries": True,
+    "fast_query_margin": 1e-4,  # ~1,000x the largest difference measured
+    "fast_query_lowest": 20,  # beyond the due cards, plus what a daily minimum still takes
+    "fast_query_sample": 16,  # other cards predicted exactly each pass, as a check
 }
 
 
@@ -335,6 +341,7 @@ class Session:
         self.mix = [0, 0, 0, 0]  # deck, day, new cards answered, reviews answered: the fork's NewReviewMixProgress
         self._mix_log: list[int] = []
         self.refreshes = {"exact": 0, "background": 0, "candidates": 0, "single": 0, "quick": 0}
+        self.fast_query_failed = False  # a fast pass's check found a difference beyond the margin
         # (I11) told the model's prediction before each answer taken in, as a
         # replay of the history records it: the answer's row of the stored
         # calibration data. None: answers are given without asking.
@@ -1221,16 +1228,23 @@ class Session:
             with self._lock:
                 cards = selector() if selector is not None else [cid for cid, card in self.cards.items() if card.on]
                 self._answered_in_pass = set()
+            fast = self._fast_queries()
             fresh: dict[int, float] = {}
+            moments: list[tuple[list[int], int]] = []  # each slice and when it was predicted
             for index in range(0, len(cards), size):
                 while self._foreground.is_set():  # a pick is waiting for the engine
                     time.sleep(0.002)
                 if self._pass_cancel.is_set() or engine is None:
                     return False
+                part = cards[index : index + size]
+                now = int(time.time() * 1000)
                 try:
-                    fresh.update(engine.query(cards[index : index + size], int(time.time() * 1000)))
+                    fresh.update(engine.query(part, now, fast=fast))
                 except EngineError:
                     return False
+                moments.append((part, now))
+            if fast and not self._confirm_exactly(fresh, moments):
+                return False
             with self._lock:
                 if self._pass_cancel.is_set():
                     return False
@@ -1343,6 +1357,70 @@ class Session:
         else:
             self.refreshes["background"] += 1
             self.refresh_all()
+
+    def _fast_queries(self) -> bool:
+        """Whether a full pass predicts fast and confirms exactly
+        (screening.py): only the WebAssembly engine has two arithmetics."""
+        engine = self.engine
+        return (
+            bool(self.config.get("fast_queries", True))
+            and not self.fast_query_failed
+            and engine is not None
+            and getattr(engine, "mode", None) == WASM
+        )
+
+    def _confirm_exactly(self, fresh: dict[int, float], moments: list[tuple[list[int], int]]) -> bool:
+        """Predicts exactly, each at the moment its slice was predicted, the
+        cards of a fast pass that can decide something, and a sample of the
+        others as a check; puts the exact predictions in `fresh`. If the
+        sample is further from the fast ones than a tenth of the margin, the
+        whole pass is predicted exactly instead (and the passes after it).
+        False where the engine failed or the pass was cancelled."""
+        engine = self.engine
+        margin = float(self.config.get("fast_query_margin", 1e-4))
+        lowest = int(self.config.get("fast_query_lowest", 200))
+        with self._lock:
+            targets = {cid: self.cards[cid].target for cid in fresh if cid in self.cards}
+            # the decks as the reviewer last read them (this thread must not
+            # read the collection); none yet: enough for a usual minimum
+            known = self._decks[1] if self._decks is not None else None
+        # (a daily minimum not yet met takes that many more beyond the due ones)
+        if known is None:
+            lowest += 200
+        else:
+            lowest += max((max(0, deck.preset.minimum_per_day - deck.done) for deck in known.values() if deck.preset.enabled), default=0)
+        confirm = screening.cards_to_confirm(fresh, targets, margin, lowest)
+        others = [cid for cid in fresh if cid not in confirm]
+        sample = set(random.sample(others, min(len(others), int(self.config.get("fast_query_sample", 32)))))
+        exact: dict[int, float] = {}
+        for part, now in moments:
+            ids = [cid for cid in part if cid in confirm or cid in sample]
+            if not ids:
+                continue
+            while self._foreground.is_set():
+                time.sleep(0.002)
+            if self._pass_cancel.is_set() or engine is None:
+                return False
+            try:
+                exact.update(engine.query(ids, now))
+            except EngineError:
+                return False
+            for cid in ids:
+                if cid not in exact:
+                    fresh.pop(cid, None)
+        worst = screening.worst_difference(fresh, exact, sample)
+        self.timings["fast_query_confirmed"] = len(confirm)
+        self.timings["fast_query_worst"] = worst
+        if worst > margin / 10:
+            # the margin no longer holds: exact from now on
+            self.fast_query_failed = True
+            for part, now in moments:
+                try:
+                    exact.update(engine.query(part, now))  # type: ignore[union-attr]
+                except EngineError:
+                    return False
+        fresh.update(exact)
+        return True
 
     def _score_now(self, chosen: list[int]) -> None:
         """Predicts these cards and puts them in among the predictions at hand."""
