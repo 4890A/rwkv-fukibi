@@ -300,7 +300,7 @@ const MATHS_CALLS: [(&str, usize); 9] = [
 ];
 
 /// (the file, the fork's text, what WebAssembly computes in its place)
-const KERNELS: [(&str, &str, &str); 3] = [
+const KERNELS: [(&str, &str, &str); 5] = [
     (
         "engine.rs",
         r#"#[cfg(all(not(target_arch = "aarch64"), not(target_arch = "x86_64")))]
@@ -352,6 +352,56 @@ fn dot_product_arch(left: &[f32], right: &[f32]) -> f32 {
                         *value = crate::fma_f32(weight, activation, *value);
                         continue;
                     }
+"#,
+    ),
+    (
+        "engine.rs",
+        r#"        #[cfg(target_arch = "x86_64")]
+        if rows >= 4 && x86_avx2_fma_available() {
+"#,
+        r#"        // (WebAssembly: row by row, as add_scaled_in_place_avx2_fma
+        // computes each element; linear_apply_block_avx2_fma gives the same)
+        #[cfg(target_arch = "wasm32")]
+        #[allow(clippy::needless_return)]
+        {
+            for (row, out) in outs.chunks_exact_mut(self.output).enumerate() {
+                crate::linear_row_fused8(&inputs[row * self.input..(row + 1) * self.input], &weight_by_input, out, self.input, self.output);
+            }
+            return;
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        if rows >= 4 && x86_avx2_fma_available() {
+"#,
+    ),
+    (
+        "engine.rs",
+        r#"        #[allow(unreachable_code)]
+        for (column, scale) in input.iter().copied().enumerate() {
+            if scale == 0.0 {
+                continue;
+            }
+            let weight_column = &weight_by_input[column * self.output..(column + 1) * self.output];
+            add_scaled_in_place(out, weight_column, scale);
+        }
+"#,
+        r#"        // (WebAssembly: as add_scaled_in_place_avx2_fma computes each
+        // element, the outputs held in registers through all columns)
+        #[cfg(target_arch = "wasm32")]
+        #[allow(clippy::needless_return)]
+        {
+            crate::linear_row_fused8(input, &weight_by_input, out, self.input, self.output);
+            return;
+        }
+
+        #[allow(unreachable_code)]
+        for (column, scale) in input.iter().copied().enumerate() {
+            if scale == 0.0 {
+                continue;
+            }
+            let weight_column = &weight_by_input[column * self.output..(column + 1) * self.output];
+            add_scaled_in_place(out, weight_column, scale);
+        }
 "#,
     ),
 ];

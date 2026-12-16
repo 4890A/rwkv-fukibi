@@ -27,7 +27,7 @@ mod trigf;
 
 pub use expf::expf;
 pub use fma::fma_f32;
-pub use kernels::{add_scaled_fused8, dot_fused8};
+pub use kernels::{add_scaled_fused8, dot_fused8, linear_row_fused8};
 pub use logf::logf;
 pub use log1pf::log1pf;
 pub use tanhf::tanhf;

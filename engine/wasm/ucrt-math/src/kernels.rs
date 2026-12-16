@@ -103,6 +103,57 @@ pub fn dot_fused8(left: &[f32], right: &[f32]) -> f32 {
     sum
 }
 
+/// `Linear::apply_into` as x86-64 with AVX2/FMA computes it (column by
+/// column `add_scaled_in_place_avx2_fma`): each output starts from `out`
+/// (its bias), then for every column with a non-zero input in ascending
+/// order `out[o] = fma(weights[c * outputs + o], input[c], out[o])` on
+/// outputs below `outputs / 8 * 8`, a separate multiply and add above.
+///
+/// WebAssembly holds 16 outputs (then 8) in double precision through all
+/// columns and rounds them to f32 after every step; one check per column
+/// finds the steps the rounding may get wrong (a sum on an f32 midpoint
+/// that is not exact, or a result below 2^-125), and only those columns are
+/// redone with `fma_f32`, lane by lane.
+pub fn linear_row_fused8(input: &[f32], weights: &[f32], out: &mut [f32], inputs: usize, outputs: usize) {
+    assert!(input.len() >= inputs && out.len() >= outputs && weights.len() >= inputs * outputs);
+    let vector_end = outputs / 8 * 8;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let mut block = 0;
+        while block + 16 <= vector_end {
+            // SAFETY: the lengths were checked above; block + 16 <= outputs.
+            unsafe { simd::row_block::<8>(input, weights, out, inputs, outputs, block) };
+            block += 16;
+        }
+        while block < vector_end {
+            // SAFETY: as above, block + 8 <= outputs.
+            unsafe { simd::row_block::<4>(input, weights, out, inputs, outputs, block) };
+            block += 8;
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    for o in 0..vector_end {
+        let mut acc = out[o];
+        for c in 0..inputs {
+            let scale = input[c];
+            if scale != 0.0 {
+                acc = fma_f32(weights[c * outputs + o], scale, acc);
+            }
+        }
+        out[o] = acc;
+    }
+    for o in vector_end..outputs {
+        let mut acc = out[o];
+        for c in 0..inputs {
+            let scale = input[c];
+            if scale != 0.0 {
+                acc += weights[c * outputs + o] * scale;
+            }
+        }
+        out[o] = acc;
+    }
+}
+
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub mod simd {
     use core::arch::wasm32::*;
@@ -143,6 +194,83 @@ pub mod simd {
         r
     }
 
+
+    /// N double-precision pairs (2N outputs from `block`) through all
+    /// columns; see `linear_row_fused8`.
+    #[inline(always)]
+    pub(super) unsafe fn row_block<const N: usize>(input: &[f32], weights: &[f32], out: &mut [f32], inputs: usize, outputs: usize, block: usize) {
+        let low_bits = i64x2_splat((1 << 29) - 1);
+        let halfway = i64x2_splat(1 << 28);
+        let tiny = f64x2_splat(f64::from_bits((1023 - 125) << 52)); // 2^-125
+        let o = out.as_mut_ptr().add(block);
+        let mut acc = [f64x2_splat(0.0); N];
+        for k in 0..N / 2 {
+            let v = v128_load(o.add(4 * k) as *const v128);
+            acc[2 * k] = f64x2_promote_low_f32x4(v);
+            acc[2 * k + 1] = f64x2_promote_low_f32x4(i32x4_shuffle::<2, 3, 2, 3>(v, v));
+        }
+        for c in 0..inputs {
+            let scale = *input.get_unchecked(c);
+            if scale == 0.0 {
+                continue;
+            }
+            let s = f64x2_splat(scale as f64);
+            let w = weights.as_ptr().add(c * outputs + block);
+            let mut t = [f64x2_splat(0.0); N];
+            let mut p = [f64x2_splat(0.0); N];
+            let mut flag = i64x2_splat(0);
+            for k in 0..N / 2 {
+                let v = v128_load(w.add(4 * k) as *const v128);
+                p[2 * k] = f64x2_mul(f64x2_promote_low_f32x4(v), s);
+                p[2 * k + 1] = f64x2_mul(f64x2_promote_low_f32x4(i32x4_shuffle::<2, 3, 2, 3>(v, v)), s);
+            }
+            for i in 0..N {
+                t[i] = f64x2_add(p[i], acc[i]);
+                flag = v128_or(flag, i64x2_eq(v128_and(t[i], low_bits), halfway));
+                flag = v128_or(flag, f64x2_lt(f64x2_abs(t[i]), tiny));
+            }
+            if v128_any_true(flag) && column_needs_care::<N>(&p, &acc, &t, low_bits, halfway, tiny) {
+                // this column lane by lane, each fused exactly
+                let mut lanes = [0.0f64; 16];
+                for i in 0..N {
+                    v128_store(lanes.as_mut_ptr().add(2 * i) as *mut v128, acc[i]);
+                }
+                for (k, lane) in lanes.iter_mut().enumerate().take(2 * N) {
+                    *lane = crate::fma_f32(*w.add(k), scale, *lane as f32) as f64;
+                }
+                for i in 0..N {
+                    acc[i] = v128_load(lanes.as_ptr().add(2 * i) as *const v128);
+                }
+                continue;
+            }
+            for i in 0..N {
+                acc[i] = f64x2_promote_low_f32x4(f32x4_demote_f64x2_zero(t[i]));
+            }
+        }
+        for k in 0..N / 2 {
+            let v = i32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(acc[2 * k]), f32x4_demote_f64x2_zero(acc[2 * k + 1]));
+            v128_store(o.add(4 * k) as *mut v128, v);
+        }
+    }
+
+    /// Whether a column's step has a lane the rounding to f32 may get
+    /// wrong: a sum on an f32 midpoint that is not exact (TwoSum's error is
+    /// not zero; an exact one is rounded right, ties to even), or a sum below
+    /// 2^-125 that is not zero (where f32's halfway points lie elsewhere).
+    #[cold]
+    #[inline(never)]
+    fn column_needs_care<const N: usize>(p: &[v128; N], c: &[v128; N], t: &[v128; N], low_bits: v128, halfway: v128, tiny: v128) -> bool {
+        let mut bad = i64x2_splat(0);
+        for i in 0..N {
+            let bp = f64x2_sub(t[i], p[i]);
+            let err = f64x2_add(f64x2_sub(p[i], f64x2_sub(t[i], bp)), f64x2_sub(c[i], bp));
+            let midpoint = i64x2_eq(v128_and(t[i], low_bits), halfway);
+            bad = v128_or(bad, v128_and(midpoint, f64x2_ne(err, f64x2_splat(0.0))));
+            let small = v128_and(f64x2_lt(f64x2_abs(t[i]), tiny), f64x2_ne(t[i], f64x2_splat(0.0)));
+            bad = v128_or(bad, small);
+        }
+        v128_any_true(bad)
+    }
 
     /// Whether one of the sums `t = p + c` lies on an f32 midpoint and is not
     /// exact (TwoSum's error is not zero): the only ones the rounding to f32

@@ -288,6 +288,6 @@ impl UcrtMath for f64 {
 
 /// `a * b + c` with one rounding, as x86's `vfmadd*ps` (build.rs, KERNELS),
 /// and the two kernels the fork writes for x86-64 with AVX2/FMA.
-pub(crate) use ucrt_math::{add_scaled_fused8, dot_fused8, fma_f32};
+pub(crate) use ucrt_math::{add_scaled_fused8, dot_fused8, fma_f32, linear_row_fused8};
 
 include!(concat!(env!("OUT_DIR"), "/rwkv_entry.rs"));
